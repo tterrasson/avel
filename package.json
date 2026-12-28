@@ -17,6 +17,8 @@
     "bench": "bun run generate:bench && bun run --filter '@avel/runtime' bench:browser",
     "bench:history": "bun run build && bun run generate:bench && bun packages/runtime/browser/run-bench.ts --history",
     "check:npm": "sh scripts/check-npm.sh",
-    "publish:npm": "sh scripts/publish-npm.sh"
+    "check:pypi": "sh scripts/check-pypi.sh",
+    "publish:npm": "sh scripts/publish-npm.sh",
+    "publish:pypi": "sh scripts/publish-pypi.sh"
   }
 }
