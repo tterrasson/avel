@@ -5,11 +5,12 @@ import { relativeError } from "./numeric.js";
  * Every model exported by `avel_export.bench` runs on avel (f32, and f16 when
  * the device and the model allow it) and on ONNX Runtime Web's WebGPU backend,
  * on the same random input. A run is end to end: upload the input, execute,
- * read the output back. Outputs of both runtimes are compared, so a speedup
- * never comes from computing something else.
+ * read the output back. Runtimes alternate in short blocks, so that GPU clock
+ * changes do not favor the one that runs last. Outputs of both runtimes are
+ * compared, so a speedup never comes from computing something else.
  */
 import { Runtime } from "../src/index.js";
-import type { Profile, WebGpuRuntime } from "../src/index.js";
+import type { ExecutionPlan, Profile, WebGpuRuntime } from "../src/index.js";
 import type { BenchmarkDevice } from "./bench-history.js";
 
 const WASM_URL = "/packages/runtime/wasm/avel_wasm_bg.wasm";
@@ -19,6 +20,8 @@ const ORT_DIST = "/packages/runtime/node_modules/onnxruntime-web/dist/";
 const params = new URLSearchParams(location.search);
 const WARMUP = Number(params.get("warmup") ?? 10);
 const RUNS = Number(params.get("runs") ?? 50);
+/** Consecutive timed runs of a runtime before switching to the next one. */
+const BLOCK = 10;
 const F16_COMPUTE = params.get("f16Compute") === "1";
 
 export interface Timing {
@@ -57,17 +60,37 @@ function randomInput(length: number): Float32Array {
   return data;
 }
 
-async function time(runtime: string, run: () => Promise<unknown>): Promise<Timing> {
-  for (let i = 0; i < WARMUP; i++) {
-    await run();
+interface Candidate {
+  runtime: string;
+  run: () => Promise<unknown>;
+  drift?: number;
+}
+
+/** Times the candidates in alternating blocks, rotating which one goes first. */
+async function time(candidates: Candidate[]): Promise<Timing[]> {
+  const timings = candidates.map(({ runtime, drift }): Timing => ({ runtime, ms: [], drift }));
+  for (const { run } of candidates) {
+    for (let i = 0; i < WARMUP; i++) {
+      await run();
+    }
   }
-  const ms: number[] = [];
-  for (let i = 0; i < RUNS; i++) {
-    const start = performance.now();
-    await run();
-    ms.push(performance.now() - start);
+  for (let done = 0, round = 0; done < RUNS; done += BLOCK, round++) {
+    const count = Math.min(BLOCK, RUNS - done);
+    for (let i = 0; i < candidates.length; i++) {
+      const index = (round + i) % candidates.length;
+      const { run } = candidates[index]!;
+      const { ms } = timings[index]!;
+      for (let j = 0; j < count; j++) {
+        const start = performance.now();
+        await run();
+        ms.push(performance.now() - start);
+      }
+    }
   }
-  return { runtime, ms: ms.sort((a, b) => a - b) };
+  for (const { ms } of timings) {
+    ms.sort((a, b) => a - b);
+  }
+  return timings;
 }
 
 async function benchmark(
@@ -93,9 +116,11 @@ async function benchmark(
     const feeds = { [session.inputNames[0]!]: new ort.Tensor("float32", data, shape) };
     const reference = (await session.run(feeds))[session.outputNames[0]!]!.data;
     if (!(reference instanceof Float32Array)) throw new Error("expected f32 ONNX output");
-    const timings = [await time("onnxruntime-web", () => session!.run(feeds))];
+    const candidates: Candidate[] = [
+      { runtime: "onnxruntime-web", run: () => session!.run(feeds) },
+    ];
 
-    let trace: object | undefined;
+    let profiled: ExecutionPlan | undefined;
     const modes = [
       { runtime: "avel", f16: false, f16Compute: false },
       { runtime: "avel f16", f16: true, f16Compute: false },
@@ -107,16 +132,24 @@ async function benchmark(
       }
       const plan = await model.compile({ [input!.name]: shape }, { f16, f16Compute });
       const actual = (await plan.run(inputs))[output!.name] as Float32Array;
-      const timing = await time(runtime, () => plan.run(inputs));
-      timing.drift = relativeError(actual, reference);
-      timings.push(timing);
+      candidates.push({
+        runtime,
+        run: () => plan.run(inputs),
+        drift: relativeError(actual, reference),
+      });
       if (!f16 && plan.profiling) {
-        const profile: Profile = await plan.profile(inputs);
-        trace = profile.trace(name);
-        log(
-          `${name}: ${plan.plan.dispatches.length} dispatches, ${(profile.totalNs / 1e6).toFixed(2)} ms on the GPU`,
-        );
+        profiled = plan;
       }
+    }
+
+    const timings = await time(candidates);
+    let trace: object | undefined;
+    if (profiled) {
+      const profile: Profile = await profiled.profile(inputs);
+      trace = profile.trace(name);
+      log(
+        `${name}: ${profiled.plan.dispatches.length} dispatches, ${(profile.totalNs / 1e6).toFixed(2)} ms on the GPU`,
+      );
     }
     return { name, timings, trace };
   } finally {

@@ -19,7 +19,9 @@ wasm-bindgen target/wasm32-unknown-unknown/release/avel_wasm.wasm \
   --remove-producers-section \
   --out-dir packages/runtime/wasm
 
-cargo build --locked -p avel-wasm --target wasm32-unknown-unknown --profile cpu \
+# SIMD speeds up the CPU executor; the WebGPU compiler would not benefit.
+RUSTFLAGS="${RUSTFLAGS-} -C target-feature=+simd128" \
+  cargo build --locked -p avel-wasm --target wasm32-unknown-unknown --profile cpu \
   --no-default-features --features cpu
 wasm-bindgen target/wasm32-unknown-unknown/cpu/avel_wasm.wasm \
   --target web \

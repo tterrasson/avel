@@ -59,7 +59,7 @@ call; use a [Worker](#worker-hosting) to keep inference off the main thread.
 The CPU backend supports MLPs, CNNs and stateless transformers, including shape
 buckets and int8 weight dequantization. Operators it does not implement
 (sort/top-k, scatter, decoding ops) fail at compile time with a CPU backend
-error.
+error. The module requires WebAssembly SIMD (Safari 16.4 or later, for example).
 
 **WebGPU only.** GPU buffers, media inputs, custom WGSL, f16 execution and
 persistent model state.
@@ -421,16 +421,24 @@ written `"inf"`, `"-inf"` or `"nan"`.
 
 Median end-to-end latency in milliseconds (input upload, run and output
 readback), batch 1 at 224×224, compared with ONNX Runtime Web 1.31 on its
-WebGPU backend, in headless Brave on an Apple GPU:
+WebGPU backend, in headless Brave 159 on an Apple M5 running on battery. Each
+value is the median of six passes of 300 runs, after 50 warm-up runs:
 
 | Model | ONNX Runtime Web | avel | avel f16 |
 | --- | --: | --: | --: |
-| ResNet-18 | 6.3 | 4.4 (1.43×) | 3.6 (1.75×) |
-| MobileNetV3 small | 2.3 | 1.3 (1.77×) | 1.4 (1.64×) |
-| MobileNetV3 large | 3.4 | 2.8 (1.21×) | 1.9 (1.79×) |
+| ResNet-18 | 5.6 | 4.0 (1.38×) | 3.6 (1.56×) |
+| MobileNetV3 small | 2.7 | 1.2 (2.25×) | 1.1 (2.45×) |
+| MobileNetV3 large | 6.0 | 1.9 (3.18×) | 1.9 (3.18×) |
+
+These passes timed each runtime in turn, ONNX Runtime first, and that order
+affects the results: on MobileNetV3 large, the ONNX Runtime median ranged from
+2.5 to 6.5 ms between passes. When the runtimes alternate, it settles around
+4.4 ms on ResNet-18 and 2.6 ms on MobileNetV3 large, which brings the f32
+speedup down to about 1.2× and 1.3×. The benchmark now alternates them, so new
+runs will differ from this table.
 
 The f16 column stores activations and constants in f16 and computes in f32. To
-reproduce these numbers, see [Benchmarking](#benchmarking).
+measure your own machine, see [Benchmarking](#benchmarking).
 
 ## Development
 
