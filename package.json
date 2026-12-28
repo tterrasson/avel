@@ -2,7 +2,7 @@
   "name": "avel-workspace",
   "private": true,
   "license": "MIT",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "workspaces": ["packages/*"],
   "scripts": {
     "build:wasm": "sh scripts/build-wasm.sh",
