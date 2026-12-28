@@ -73,6 +73,15 @@ test("terminates the worker when initialization fails", async () => {
   expect(worker.terminated).toBe(true);
 });
 
+test("reports a worker script that fails to load", async () => {
+  const worker = new FakeWorker();
+  const session = startSession(worker);
+  // Browsers fire a plain Event, without a message, when the script cannot be fetched.
+  worker.dispatchEvent(new Event("error"));
+  await expect(session).rejects.toThrow("worker failed to load");
+  expect(worker.terminated).toBe(true);
+});
+
 test("recovers from a send failure and rejects pending runs if the worker crashes", async () => {
   const worker = new FakeWorker();
   const session = await openSession(worker);

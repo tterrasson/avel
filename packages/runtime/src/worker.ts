@@ -131,7 +131,10 @@ export class WorkerSession {
       if (response.error) pending.reject(new AvelError(response.error));
       else pending.resolve(response);
     });
-    worker.addEventListener("error", (event) => this.close(new AvelError(event.message)));
+    // A script that cannot be fetched fires a plain Event, without a message.
+    worker.addEventListener("error", (event) =>
+      this.close(new AvelError(event.message || "worker failed to load")),
+    );
     worker.addEventListener("messageerror", () =>
       this.close(new AvelError("worker message could not be decoded")),
     );
