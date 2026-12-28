@@ -20,6 +20,12 @@ use crate::kernel::{Epilogue, Expr, Kernel, KernelNode, Prologue, PrologueKind};
 use crate::ops::{Movement, Resize, ResizeMode};
 use crate::view::View;
 
+/// The largest expression fusion builds. An element read several times is
+/// computed by as many copies of its expression, so chains such as `x = x * x`
+/// would otherwise grow exponentially, and long ones nest deeper than WGSL
+/// compilers accept.
+const MAX_EXPRESSION: usize = 128;
+
 /// Fuses `kernels`, in execution order. `fusible(buffer)` tells whether the
 /// buffer is an intermediate, which fusion may drop; `max_bindings` bounds the
 /// buffers a fused kernel may bind, its output included.
@@ -183,7 +189,8 @@ fn candidate(
                 .all(|view| same_coordinates(view, &node.output)),
             _ => Some(producer) == latest && !read_before && !expr.uses_index(),
         } && reads_unchanged(kernels, uses, source, producer, consumer)
-            && fused_bindings(source, node, buffer) <= max_bindings;
+            && fused_bindings(source, node, buffer) <= max_bindings
+            && fused_size(source, node, buffer) <= MAX_EXPRESSION;
         if fits {
             return Some(producer);
         }
@@ -230,6 +237,21 @@ fn fused_bindings(producer: &KernelNode, consumer: &KernelNode, buffer: usize) -
         }
     }
     bound.len()
+}
+
+/// The size of the expression fusing `consumer` into `producer` through
+/// `buffer` gives, without building it.
+fn fused_size(producer: &KernelNode, consumer: &KernelNode, buffer: usize) -> usize {
+    let Kernel::ElementWise(outer) = &consumer.kernel else {
+        unreachable!("only element-wise kernels fuse with their producer");
+    };
+    let inner = match (&producer.kernel, &producer.epilogue) {
+        (Kernel::ElementWise(expr), _) => expr.size(),
+        (_, Some(epilogue)) => epilogue.expr.size(),
+        (_, None) => 1,
+    };
+    let copies = outer.count_inputs(&|index| consumer.inputs[index].buffer == buffer);
+    outer.size() + copies * (inner - 1)
 }
 
 /// Whether `view` reads a tensor at the coordinates `output` wrote it at.

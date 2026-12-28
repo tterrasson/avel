@@ -84,7 +84,7 @@ impl Rows {
             };
             let result = match self.op {
                 Operation::Reduce(kind) => {
-                    let sum = (0..depth).map(|i| float(memory, i)).sum::<f32>();
+                    let sum = sum(depth, |i| float(memory, i));
                     match kind {
                         ReduceKind::Sum => sum.to_bits(),
                         ReduceKind::Mean => (sum / depth as f32).to_bits(),
@@ -94,18 +94,24 @@ impl Rows {
                     let max = (0..depth)
                         .map(|i| float(memory, i))
                         .fold(f32::NEG_INFINITY, f32::max);
-                    let sum = (0..depth)
-                        .map(|i| (float(memory, i) - max).exp())
-                        .sum::<f32>();
-                    let ln = if log { sum.ln() } else { 0.0 };
-                    for i in 0..depth {
-                        let centered = float(memory, i) - max;
-                        let value = if log {
-                            centered - ln
-                        } else {
-                            centered.exp() / sum
-                        };
+                    if log {
+                        let ln = sum(depth, |i| (float(memory, i) - max).exp()).ln();
+                        for i in 0..depth {
+                            let value = float(memory, i) - max - ln;
+                            output.write(memory, store_at(i), value.to_bits());
+                        }
+                        continue;
+                    }
+                    // The output holds the exponentials until their sum is known.
+                    let sum = sum(depth, |i| {
+                        let value = (float(memory, i) - max).exp();
                         output.write(memory, store_at(i), value.to_bits());
+                        value
+                    });
+                    for i in 0..depth {
+                        let offset = store_at(i);
+                        let value = output.float(memory, offset) / sum;
+                        output.write(memory, offset, value.to_bits());
                     }
                     continue;
                 }
@@ -129,13 +135,12 @@ impl Rows {
                     }
                 }
                 Operation::Row(RowKind::Variance { correction }) => {
-                    let mean = (0..depth).map(|i| float(memory, i)).sum::<f32>() / depth as f32;
-                    let sum = (0..depth)
-                        .map(|i| {
-                            let delta = float(memory, i) - mean;
-                            delta * delta
-                        })
-                        .sum::<f32>();
+                    let origin = float(memory, 0);
+                    let mean = sum(depth, |i| float(memory, i) - origin) / depth as f32;
+                    let sum = sum(depth, |i| {
+                        let delta = (float(memory, i) - origin) - mean;
+                        delta * delta
+                    });
                     (sum / (depth as f32 - correction).max(0.0)).to_bits()
                 }
                 Operation::Row(RowKind::Any) => {
@@ -170,22 +175,30 @@ impl Rows {
                     continue;
                 }
                 Operation::Normalize { eps, rms, weight } => {
-                    let mean = if rms {
-                        0.0
+                    let (origin, mean) = if rms {
+                        (0.0, 0.0)
                     } else {
-                        (0..depth).map(|i| float(memory, i)).sum::<f32>() / depth as f32
+                        let origin = float(memory, 0);
+                        (
+                            origin,
+                            sum(depth, |i| float(memory, i) - origin) / depth as f32,
+                        )
                     };
-                    let variance = (0..depth)
-                        .map(|i| {
-                            let delta = float(memory, i) - mean;
-                            delta * delta
-                        })
-                        .sum::<f32>()
-                        / depth as f32;
+                    let centered = |memory: &Memory, i| {
+                        if rms {
+                            float(memory, i)
+                        } else {
+                            (float(memory, i) - origin) - mean
+                        }
+                    };
+                    let variance = sum(depth, |i| {
+                        let delta = centered(memory, i);
+                        delta * delta
+                    }) / depth as f32;
                     let scale = (variance + eps).sqrt().recip();
                     for i in 0..depth {
                         let index = row * depth + i;
-                        let mut value = (float(memory, i) - mean) * scale;
+                        let mut value = centered(memory, i) * scale;
                         if weight {
                             value *= f32::from_bits(inputs[1].get(memory, index));
                         }
@@ -200,6 +213,20 @@ impl Rows {
             output.put(memory, row, result);
         }
     }
+}
+
+/// Sums `count` values block by block: a single f32 accumulator would drop
+/// the low bits of each term once the total is large.
+fn sum(count: usize, mut value: impl FnMut(usize) -> f32) -> f32 {
+    const BLOCK: usize = 1024;
+    (0..count)
+        .step_by(BLOCK)
+        .map(|start| {
+            (start..count.min(start + BLOCK))
+                .map(&mut value)
+                .sum::<f32>()
+        })
+        .sum()
 }
 
 pub(super) fn better(value: u32, best: u32, dtype: Dtype, max: bool) -> bool {

@@ -48,6 +48,18 @@ pub(super) fn resolve_arange(attributes: &Attributes) -> Result<(Op, Vec<u64>), 
     Ok((op, vec![count as u64]))
 }
 
+/// The value of a fill, the only scalar that may be infinite or NaN. JSON has
+/// no such numbers: the exporter writes them as strings.
+fn fill_value(attributes: &Attributes, name: &str) -> Result<Number, String> {
+    Ok(Number::Float(match attributes.get(name) {
+        Some(Attr::Str(value)) if value == "-inf" => f64::NEG_INFINITY,
+        Some(Attr::Str(value)) if value == "inf" => f64::INFINITY,
+        Some(Attr::Str(value)) if value == "nan" => f64::NAN,
+        Some(Attr::Float(value)) => *value,
+        _ => return attributes.required_number(name),
+    }))
+}
+
 /// `full(size, value)`, `full_like(input, value)` and `scalar_tensor(value)`.
 /// `like` is the shape and dtype of the input of `full_like`.
 pub(super) fn resolve_full(
@@ -55,24 +67,19 @@ pub(super) fn resolve_full(
     like: Option<(&[u64], Dtype)>,
 ) -> Result<(Op, Vec<u64>), String> {
     let (value, shape) = match like {
-        Some((shape, _)) => (attributes.required_number("fill_value")?, shape.to_vec()),
+        Some((shape, _)) => (fill_value(attributes, "fill_value")?, shape.to_vec()),
         None if attributes.get("size").is_some() => {
             let size = attributes.ints("size")?.unwrap_or_default();
             let shape = size
                 .into_iter()
                 .map(|size| u64::try_from(size).map_err(|_| format!("invalid size {size}")))
                 .collect::<Result<_, _>>()?;
-            (attributes.required_number("fill_value")?, shape)
+            (fill_value(attributes, "fill_value")?, shape)
         }
         // `scalar_tensor` defaults to the float dtype, whatever the scalar.
         None => {
-            let value = match attributes.get("s") {
-                Some(Attr::Str(value)) if value == "-inf" => f64::NEG_INFINITY,
-                Some(Attr::Str(value)) if value == "inf" => f64::INFINITY,
-                Some(Attr::Str(value)) if value == "nan" => f64::NAN,
-                _ => attributes.required_number("s")?.as_f64(),
-            };
-            (Number::Float(value), Vec::new())
+            let value = fill_value(attributes, "s")?;
+            (Number::Float(value.as_f64()), Vec::new())
         }
     };
     let dtype = match (attributes.dtype("dtype")?, like) {
@@ -81,7 +88,7 @@ pub(super) fn resolve_full(
         (None, None) => value.default_dtype(),
     };
     if !dtype.is_float() && !value.as_f64().is_finite() {
-        return Err("non-finite scalar tensors require a float dtype".to_owned());
+        return Err("a non-finite fill requires a float dtype".to_owned());
     }
     if dtype.is_int() && !fits_int(value.as_f64().trunc()) {
         return Err(format!("{} does not fit in 32 bits", value.as_f64()));

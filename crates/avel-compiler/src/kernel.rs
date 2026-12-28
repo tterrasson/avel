@@ -87,6 +87,8 @@ pub enum UnaryFn {
     Erf,
     Expm1,
     Log1p,
+    /// Whether a float is not zero, subnormal numbers included.
+    NonZero,
     Sin,
     Cos,
     Floor,
@@ -169,6 +171,7 @@ impl Expr {
             Expr::Unary(UnaryFn::Not | UnaryFn::Abs | UnaryFn::Neg | UnaryFn::Sign, operand) => {
                 operand.ty(input, acc)
             }
+            Expr::Unary(UnaryFn::NonZero, _) => ScalarType::Bool,
             Expr::Unary(..) => ScalarType::F32,
             Expr::Binary(function, _, _) if function.compares() => ScalarType::Bool,
             Expr::Binary(_, left, _) => left.ty(input, acc),
@@ -217,6 +220,22 @@ impl Expr {
         matches!(self, Expr::Index(_)) || self.children().any(Expr::uses_index)
     }
 
+    /// The number of operations and operands in the expression.
+    pub fn size(&self) -> usize {
+        1 + self.children().map(Expr::size).sum::<usize>()
+    }
+
+    /// How many operands `matches` accepts, by input index.
+    pub fn count_inputs(&self, matches: &impl Fn(usize) -> bool) -> usize {
+        match self {
+            Expr::Input(index) => usize::from(matches(*index)),
+            _ => self
+                .children()
+                .map(|child| child.count_inputs(matches))
+                .sum(),
+        }
+    }
+
     /// Whether recomputing the expression on every read costs little: a few
     /// arithmetic operations, no transcendental function.
     pub fn is_cheap(&self) -> bool {
@@ -226,7 +245,10 @@ impl Expr {
             }
             *budget -= 1;
             match expr {
-                Expr::Unary(UnaryFn::Not | UnaryFn::Abs | UnaryFn::Neg | UnaryFn::Sign, _) => {}
+                Expr::Unary(
+                    UnaryFn::Not | UnaryFn::NonZero | UnaryFn::Abs | UnaryFn::Neg | UnaryFn::Sign,
+                    _,
+                ) => {}
                 Expr::Unary(..)
                 | Expr::Binary(BinaryFn::Pow | BinaryFn::PowOdd | BinaryFn::PowI32, ..) => {
                     return false;

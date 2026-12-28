@@ -56,10 +56,14 @@ pub(super) fn layer_norm(
             .collect();
         linear(output.offset, &terms)
     };
-    let normalized_value = match rms {
-        true => format!("{read} * rstd"),
-        false => format!("({read} - mean) * rstd"),
+    let centered = match rms {
+        true => read.clone(),
+        false => {
+            io.add_helper(DIFFERENCE);
+            super::rows::centered(&read)
+        }
     };
+    let normalized_value = format!("{centered} * rstd");
     let affine = |index: usize| io.read(index, &gather(&element, output, &node.inputs[index]));
     let value = if weight {
         format!("({normalized_value} * {})", affine(1))
@@ -84,16 +88,8 @@ pub(super) fn layer_norm(
         false => sum.to_owned(),
     };
     let mean = match rms {
-        true => "let mean = 0.0;".to_owned(),
-        false => wgsl!(
-            "layer_norm_mean.wgsl",
-            first = first,
-            depth = depth,
-            step = step,
-            read = read,
-            sum = total("sum"),
-            depth_f32 = float(depth as f32),
-        ),
+        true => String::new(),
+        false => super::rows::mean("e", &first, &step, depth, &read, &total("sum")),
     };
     let body = wgsl!(
         "layer_norm.wgsl",
@@ -102,7 +98,7 @@ pub(super) fn layer_norm(
         first = first,
         depth = depth,
         step = step,
-        read = read,
+        centered = centered,
         sum = total("sq"),
         depth_f32 = float(depth as f32),
         eps = float(eps),

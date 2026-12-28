@@ -8,10 +8,11 @@ var<workgroup> b: array<{{ty}}, {{area}}>;
 
 @compute @workgroup_size({{tile}}, {{tile}})
 fn {{entry_point}}(@builtin(local_invocation_id) local: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>) {
-    let block = group.x + group.y * {{gx}}u;
-    if (block >= {{groups}}u) {
+    let index = group.x + group.y * {{max_workgroups}}u;
+    if (index >= {{groups}}u) {
         return;
     }
+    let block = {{block}};
     {{batch}}
     let row = (block / {{columns}}u) * {{tile}}u + local.y;
     let col = (block % {{columns}}u) * {{tile}}u + local.x;

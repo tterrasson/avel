@@ -218,6 +218,27 @@ impl Index {
         offset
     }
 
+    /// Splits `count` elements from logical index `start` into runs of evenly
+    /// spaced ones, calling `run(position, offset, stride, length)` with their
+    /// position from `start`.
+    #[inline]
+    fn runs(&self, start: usize, count: usize, mut run: impl FnMut(usize, usize, usize, usize)) {
+        if count == 0 {
+            return;
+        }
+        if self.contiguous {
+            return run(0, start, 1, count);
+        }
+        let axis = self.shape.len() - 1;
+        let mut position = 0;
+        while position < count {
+            let index = start + position;
+            let length = (self.shape[axis] - index % self.shape[axis]).min(count - position);
+            run(position, self.at(index), self.strides[axis], length);
+            position += length;
+        }
+    }
+
     #[inline]
     fn coordinate(&self, axis: usize, index: usize) -> usize {
         index / self.logical[axis] % self.shape[axis]
@@ -256,6 +277,51 @@ impl Tensor {
     #[inline]
     fn get(&self, memory: &Memory, index: usize) -> u32 {
         self.read(memory, self.index.at(index))
+    }
+
+    /// Reads the elements from logical index `start` into `values`.
+    #[inline]
+    fn load(&self, memory: &Memory, start: usize, values: &mut [u32]) {
+        let data = memory.read(self.buffer);
+        self.index
+            .runs(start, values.len(), |position, offset, stride, length| {
+                let values = &mut values[position..position + length];
+                let first = self.offset + offset;
+                match (self.dtype, stride) {
+                    (Dtype::I8, _) => {
+                        for (i, value) in values.iter_mut().enumerate() {
+                            *value = self.read(memory, offset + i * stride);
+                        }
+                    }
+                    (_, 0) => values.fill(data[first]),
+                    (_, 1) => values.copy_from_slice(&data[first..first + length]),
+                    _ => {
+                        for (value, &word) in
+                            values.iter_mut().zip(data[first..].iter().step_by(stride))
+                        {
+                            *value = word;
+                        }
+                    }
+                }
+            });
+    }
+
+    /// Writes `values` from logical index `start`.
+    #[inline]
+    fn store(&self, memory: &mut Memory, start: usize, values: &[u32]) {
+        let data = memory.write(self.buffer);
+        self.index
+            .runs(start, values.len(), |position, offset, stride, length| {
+                let first = self.offset + offset;
+                let source = &values[position..position + length];
+                if stride == 1 {
+                    data[first..first + length].copy_from_slice(source);
+                } else {
+                    for (i, &value) in source.iter().enumerate() {
+                        data[first + i * stride] = value;
+                    }
+                }
+            });
     }
 
     #[inline]
@@ -317,6 +383,7 @@ impl Step {
             Kernel::ElementWise(expr) => CpuKernel::Elementwise(elementwise::Expression::new(
                 expr,
                 &inputs,
+                &output,
                 &node.output.shape,
             )),
             Kernel::Reduction { kind, axes, .. } => {
@@ -464,3 +531,6 @@ impl CpuPlan {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

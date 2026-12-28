@@ -36,7 +36,13 @@ pub(super) fn schedule(
     let max_bindings = limits.max_storage_buffers_per_shader_stage as usize;
     let kernels = fuse(kernels, fusible, max_bindings);
     let mut kernels = fuse_prologues(kernels, fusible, max_bindings);
-    fuse_weight_loads(&mut buffers, &mut prepare, &mut kernels, max_bindings);
+    fuse_weight_loads(
+        &mut buffers,
+        &mut prepare,
+        &mut kernels,
+        outputs,
+        max_bindings,
+    );
 
     // Outputs are read back as f32, so only intermediates and constants
     // that are not outputs may be stored in f16.
@@ -154,11 +160,13 @@ pub(super) fn schedule(
 }
 
 /// Inlines prepared dequantization into GEMM/conv loads. Keep a prepared
-/// f32 copy only for consumers that need it or have no spare binding.
+/// f32 copy only for graph outputs and for consumers that need it or have no
+/// spare binding.
 fn fuse_weight_loads(
     buffers: &mut [BufferDesc],
     prepare: &mut Vec<KernelNode>,
     kernels: &mut [KernelNode],
+    outputs: &[TensorDesc],
     max_bindings: usize,
 ) {
     let sources: HashMap<_, _> = prepare
@@ -211,6 +219,7 @@ fn fuse_weight_loads(
         .chain(kernels.iter())
         .flat_map(KernelNode::reads)
         .map(|view| view.buffer)
+        .chain(outputs.iter().map(|output| output.buffer as usize))
         .collect();
     let removed: HashSet<_> = sources
         .keys()

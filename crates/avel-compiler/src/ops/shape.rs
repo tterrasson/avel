@@ -107,6 +107,8 @@ pub(super) fn resolve_slice(
     if step < 1 {
         return Err(format!("step {step} must be positive"));
     }
+    // A longer step selects the same single element, and may overflow strides.
+    let step = step.min(size.max(1));
     // Out-of-range bounds are clamped, as in PyTorch.
     let clamp = |bound: i64| {
         let bound = if bound < 0 { bound + size } else { bound };

@@ -1120,6 +1120,39 @@ fn attention_requires_a_boolean_key_mask_to_pad_noncausal_keys() {
     assert_eq!(plan.inputs[3].shape, [8]);
     assert_eq!(plan.outputs[0].shape, [1, 2, 3, 4]);
 
+    // A negated mask is true on the padding: it would unmask the extra keys.
+    let mask_dim = &graph.inputs[3].shape[0];
+    let mask = |name: &str| ValueInfo {
+        name: name.to_owned(),
+        dtype: Dtype::Bool,
+        shape: vec![mask_dim.clone()],
+    };
+    let mut negated = graph.clone();
+    let not = Node {
+        op: "aten.bitwise_not.default".to_owned(),
+        inputs: vec![Some("mask".to_owned())],
+        outputs: vec![Some(mask("negated"))],
+        attributes: BTreeMap::new(),
+    };
+    negated.nodes.insert(0, not.clone());
+    negated.nodes[1].inputs[3] = Some("negated".to_owned());
+    assert!(
+        matches!(compile(&negated, &opts), Err(CompileError::InvalidOp { message, .. })
+            if message.contains("bucket padding"))
+    );
+    // Negating it twice gives false again.
+    let mut twice = negated;
+    twice.nodes.insert(
+        1,
+        Node {
+            inputs: vec![Some("negated".to_owned())],
+            outputs: vec![Some(mask("restored"))],
+            ..not
+        },
+    );
+    twice.nodes[2].inputs[3] = Some("restored".to_owned());
+    compile(&twice, &opts).unwrap();
+
     // Padding contributes false to a boolean mask, but zero to an additive
     // mask: the latter would leave the extra keys visible to softmax.
     graph.inputs[3].dtype = Dtype::F32;
@@ -1714,7 +1747,7 @@ fn compiles_preserved_rms_norms() {
     );
     let plan = compile_x(&graph, &[2, 5, 64]);
     assert_eq!(plan.dispatches.len(), 1);
-    assert!(plan.shaders[0].wgsl.contains("let mean = 0.0;"));
+    assert!(!plan.shaders[0].wgsl.contains("let mean ="));
     // Machine epsilon, as PyTorch defaults to.
     assert!(
         plan.shaders[0].wgsl.contains("1.1920929e-7"),
@@ -2404,4 +2437,220 @@ fn compiles_an_i8_parameter_through_dequantize_per_channel() {
             ..
         })
     ));
+}
+
+#[test]
+fn keeps_a_dequantized_weight_that_is_also_an_output() {
+    // The matmul inlines the dequantization, which leaves the prepared f32
+    // copy without a reader in the plan, but the graph still returns it.
+    let shape = &[4, 4];
+    let mut graph = graph(
+        shape,
+        &[("q", shape), ("scales", &[4])],
+        vec![
+            node(
+                "avel.dequantize_per_channel.default",
+                ["q", "scales"],
+                "weight",
+                shape,
+                json!({"axis": 0}),
+            ),
+            node("aten.mm.default", ["x", "weight"], "out", shape, json!({})),
+        ],
+        &[("out", shape), ("weight", shape)],
+    );
+    graph.parameters[0].dtype = Dtype::I8;
+    let plan = compile_x(&graph, shape);
+    assert_eq!(plan.prepare.len(), 1);
+    assert_eq!(
+        plan.prepare[0].bindings.last().unwrap().buffer,
+        plan.outputs[1].buffer
+    );
+}
+
+#[test]
+fn packs_a_copy_of_a_convolution_weight_that_is_also_an_output() {
+    let (x, w) = (&[1, 3, 8, 8], &[4, 3, 3, 3]);
+    let nodes = vec![
+        node("aten.mul.Tensor", ["w"], "scaled", w, json!({"other": 2.0})),
+        node(
+            "aten.convolution.default",
+            json!(["x", "scaled", null]),
+            "out",
+            &[1, 4, 6, 6],
+            json!({}),
+        ),
+    ];
+    let packs = |outputs: &[(&str, &[u64])]| {
+        compile_x(&graph(x, &[("w", w)], nodes.clone(), outputs), x)
+            .prepare
+            .iter()
+            .any(|dispatch| dispatch.ops == ["out.packed"])
+    };
+    // Written packed when only the convolution reads it, copied otherwise.
+    assert!(!packs(&[("out", &[1, 4, 6, 6])]));
+    assert!(packs(&[("out", &[1, 4, 6, 6]), ("scaled", w)]));
+}
+
+#[test]
+fn resamples_bicubic_resizes_that_keep_the_size() {
+    // `floor(5 * 1.15)` is 5, but PyTorch still samples at `(o + 0.5) / 1.15`.
+    let x = &[1, 1, 5, 5];
+    let dispatches = |op: &str, attributes: Json| {
+        let resize = node(op, ["x"], "out", x, attributes);
+        compile_x(&graph(x, &[], vec![resize], &[("out", x)]), x)
+            .dispatches
+            .len()
+    };
+    let scaled = |align_corners: bool| json!({"scale_factors": [1.15, 1.15], "align_corners": align_corners});
+    let bicubic = "aten.upsample_bicubic2d.vec";
+    assert_eq!(dispatches(bicubic, scaled(false)), 1);
+    // These are the identity in PyTorch.
+    assert_eq!(dispatches(bicubic, scaled(true)), 0);
+    assert_eq!(
+        dispatches(
+            bicubic,
+            json!({"output_size": [5, 5], "align_corners": false})
+        ),
+        0
+    );
+    assert_eq!(dispatches("aten.upsample_bilinear2d.vec", scaled(false)), 0);
+}
+
+#[test]
+fn bounds_the_size_of_fused_expressions() {
+    // Each squaring reads the previous one twice: inlining the whole chain
+    // would double the expression at every step.
+    let names: Vec<String> = (0..18).map(|step| format!("x{step}")).collect();
+    let nodes = names
+        .iter()
+        .enumerate()
+        .map(|(step, name)| {
+            let input = step.checked_sub(1).map_or("x", |previous| &names[previous]);
+            node("aten.mul.Tensor", [input, input], name, &[4], json!({}))
+        })
+        .collect();
+    let plan = compile_x(&graph(&[4], &[], nodes, &[("x17", &[4])]), &[4]);
+    let longest = plan.shaders.iter().map(|shader| shader.wgsl.len()).max();
+    assert!(longest.unwrap() < 10_000, "{longest:?}");
+    // Short chains still fuse.
+    assert!(plan.dispatches.len() <= 4, "{:?}", kernel_ops(&plan));
+}
+
+#[test]
+fn slices_with_a_step_past_the_end() {
+    let slice = node(
+        "aten.slice.Tensor",
+        ["x"],
+        "out",
+        &[1, 3],
+        json!({"dim": 0, "start": 1, "step": i64::MAX}),
+    );
+    compile_x(
+        &graph(&[4, 3], &[], vec![slice], &[("out", &[1, 3])]),
+        &[4, 3],
+    );
+}
+
+#[test]
+fn bucket_padding_tracks_reshaped_rows_through_element_wise_ops() {
+    // `[fixed, s]`, or `[s, fixed]`, is flattened, goes through a relu, and is
+    // returned as is or reshaped back.
+    let compiles = |symbolic_axis: usize, restore: bool| {
+        let shape = if symbolic_axis == 1 { [4, 17] } else { [17, 4] };
+        let mut nodes = vec![
+            node(
+                "aten.view.default",
+                ["x"],
+                "flat",
+                &[68],
+                json!({"size": [{"$sym": "4*s"}]}),
+            ),
+            node("aten.relu.default", ["flat"], "relu", &[68], json!({})),
+        ];
+        let mut output: (&str, &[u64]) = ("relu", &[68]);
+        if restore {
+            let mut size = [json!(4), json!(4)];
+            size[symbolic_axis] = json!({"$sym": "s"});
+            nodes.push(node(
+                "aten.view.default",
+                ["relu"],
+                "restored",
+                &shape,
+                json!({"size": size}),
+            ));
+            output = ("restored", &shape);
+        }
+        let mut graph = graph(&shape, &[], nodes, &[output]);
+        let nodes = graph.nodes.iter_mut().flat_map(|node| &mut node.outputs);
+        for value in nodes
+            .flatten()
+            .chain(&mut graph.inputs)
+            .chain(&mut graph.outputs)
+        {
+            let (axis, name) = match value.shape.len() {
+                1 => (0, "4*s"),
+                _ => (symbolic_axis, "s"),
+            };
+            value.shape[axis] = Dim::Symbolic {
+                name: name.into(),
+                min: None,
+                max: None,
+            };
+        }
+        let mut options = options("x", &shape);
+        options.bucket = Some(16);
+        match compile(&graph, &options) {
+            Ok(_) => true,
+            Err(CompileError::InvalidOp { message, .. }) if message.contains("bucket padding") => {
+                false
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    // Flattening `[4, s]` leaves padding between the rows.
+    assert!(!compiles(1, false));
+    assert!(compiles(1, true));
+    // Flattening `[s, 4]` keeps it at the end.
+    assert!(compiles(0, false));
+    assert!(compiles(0, true));
+}
+
+#[test]
+fn constant_powers_bind_no_input() {
+    let shape = &[2, 3];
+    for (op, attributes) in [
+        ("aten.pow.Tensor_Scalar", json!({"exponent": 0})),
+        ("aten.pow.Scalar", json!({"self": 1.0})),
+    ] {
+        let pow = node(op, ["x"], "out", shape, attributes);
+        let plan = compile_x(&graph(shape, &[], vec![pow], &[("out", shape)]), shape);
+        // The shader never reads `x`: binding it would not match its layout.
+        let bound: Vec<_> = plan
+            .prepare
+            .iter()
+            .chain(&plan.dispatches)
+            .map(|dispatch| dispatch.bindings.len())
+            .collect();
+        assert_eq!(bound, [1], "{op}");
+    }
+}
+
+#[test]
+fn addmm_ignores_a_bias_scaled_by_zero() {
+    let shape = &[3, 3];
+    let addmm = node(
+        "aten.addmm.default",
+        ["bias", "x", "w"],
+        "out",
+        shape,
+        json!({"beta": 0, "alpha": 1}),
+    );
+    let parameters: &[(&str, &[u64])] = &[("bias", &[3]), ("w", shape)];
+    let plan = compile_x(
+        &graph(shape, parameters, vec![addmm], &[("out", shape)]),
+        shape,
+    );
+    // PyTorch does not read it, so its NaNs do not propagate.
+    assert_eq!(plan.dispatches[0].bindings.len(), 3);
 }

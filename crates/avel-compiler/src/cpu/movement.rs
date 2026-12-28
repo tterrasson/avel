@@ -15,10 +15,9 @@ pub(super) enum Movement {
         negative: bool,
     },
     Resize([Vec<Sample>; 2], bool),
-    Cat {
-        axis: usize,
-        ends: Vec<usize>,
-    },
+    /// Elements each input contributes to a row of the output, a row holding
+    /// everything from the concatenated axis inward.
+    Cat(Vec<usize>),
     Embedding,
     Rotary {
         depth: usize,
@@ -223,18 +222,14 @@ impl Movement {
     }
 
     pub(super) fn cat(axis: usize, inputs: &[Tensor]) -> Self {
-        let mut end = 0;
-        let ends = inputs
-            .iter()
-            .map(|input| {
-                end += input.index.shape[axis];
-                end
-            })
-            .collect();
-        Self::Cat { axis, ends }
+        let row = |input: &Tensor| input.index.shape[axis..].iter().product();
+        Self::Cat(inputs.iter().map(row).collect())
     }
 
     pub(super) fn run(&self, memory: &mut Memory, inputs: &[Tensor], output: &Tensor) {
+        if let Self::Cat(rows) = self {
+            return cat(rows, memory, inputs, output);
+        }
         let input = &inputs[0];
         for linear in 0..output.index.count {
             let coord = |axis| output.index.coordinate(axis, linear);
@@ -302,26 +297,7 @@ impl Movement {
                         sum.to_bits()
                     }
                 }
-                Self::Cat { axis, ends } => {
-                    let position = coord(*axis);
-                    let i = ends.partition_point(|&end| end <= position);
-                    let start = if i == 0 { 0 } else { ends[i - 1] };
-                    let input = &inputs[i];
-                    let offset = input
-                        .index
-                        .strides
-                        .iter()
-                        .enumerate()
-                        .map(|(a, stride)| {
-                            (if a == *axis {
-                                position - start
-                            } else {
-                                coord(a)
-                            }) * stride
-                        })
-                        .sum();
-                    input.read(memory, offset)
-                }
+                Self::Cat(_) => unreachable!("concatenations copy whole rows"),
                 Self::Embedding => {
                     let width = input.index.shape[1];
                     let row = inputs[1].get(memory, linear / width) as usize;
@@ -355,6 +331,31 @@ impl Movement {
                 },
             );
         }
+    }
+}
+
+fn cat(rows: &[usize], memory: &mut Memory, inputs: &[Tensor], output: &Tensor) {
+    let width = rows.iter().sum::<usize>();
+    if width == 0 {
+        return;
+    }
+    let mut start = 0;
+    let mut block = [0; 64];
+    for (input, &length) in inputs.iter().zip(rows) {
+        for row in 0..output.index.count / width {
+            for position in (0..length).step_by(block.len()) {
+                let count = block.len().min(length - position);
+                let values = &mut block[..count];
+                input.load(memory, row * length + position, values);
+                if output.dtype == Dtype::Bool {
+                    for value in &mut *values {
+                        *value = u32::from(*value != 0);
+                    }
+                }
+                output.store(memory, row * width + start + position, values);
+            }
+        }
+        start += length;
     }
 }
 

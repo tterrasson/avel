@@ -338,7 +338,8 @@ impl Pool {
                     let x = input.float(memory, base + offset);
                     if average {
                         acc += x;
-                    } else if k == 0 || (!acc.is_nan() && (x > acc || x.is_nan())) {
+                    } else if k == 0 || x > acc || x.is_nan() {
+                        // As in PyTorch, the last NaN of the window wins.
                         acc = x;
                         best = logical;
                     }

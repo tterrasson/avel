@@ -166,7 +166,8 @@ pub(super) fn validate_bucketing(
     };
     let symbol = |name: &str, axis: usize| info.get(name).and_then(|v| v.shape.get(axis));
     // Reshapes may split/merge fixed axes while preserving each symbolic
-    // axis and its contiguous block. Moving a variable row boundary is unsafe.
+    // axis and its contiguous block. Moving a variable row boundary is unsafe,
+    // unless the only one is outermost: padding then stays at the very end.
     let pattern = |value: &ValueInfo| {
         let mut fixed = 1u64;
         let mut axes = Vec::new();
@@ -179,8 +180,26 @@ pub(super) fn validate_bucketing(
                 }
             }
         }
+        if axes.len() == 1 && fixed == 1 {
+            axes.clear();
+        }
         (axes, fixed)
     };
+    // Where padding really lies in each value, as the pattern of the tensor it
+    // was laid out for. Absent once an op makes it hard to tell.
+    let mut rows: HashMap<&str, _> = graph
+        .inputs
+        .iter()
+        .map(|input| (input.name.as_str(), pattern(input)))
+        .collect();
+    let producers: HashMap<&str, &Resolved> = nodes
+        .iter()
+        .flat_map(|node| {
+            node.outputs
+                .iter()
+                .filter_map(move |(name, _)| Some(((*name)?, node)))
+        })
+        .collect();
     for node in nodes {
         let input = |i: usize| node.inputs[i];
         let variable = |i: usize, axis: usize| symbolic(input(i), axis);
@@ -265,22 +284,11 @@ pub(super) fn validate_bucketing(
                 let query_axis = rank(0).saturating_sub(2);
                 let same_symbol = symbol(input(0), query_axis) == symbol(input(1), key_axis);
                 let bool_mask = *mask == Some(ops::MaskKind::Select)
-                    && symbol(input(3), rank(3).saturating_sub(1)) == symbol(input(1), key_axis);
+                    && symbol(input(3), rank(3).saturating_sub(1)) == symbol(input(1), key_axis)
+                    && padding_value(input(3), graph, &producers).is_none_or(|value| value == 0.0);
                 variable(0, rank(0).saturating_sub(1))
                     || variable(1, rank(1).saturating_sub(1))
                     || (variable(1, key_axis) && !(*causal && same_symbol || bool_mask))
-            }
-            // Intermediate flatten/unflatten pairs can restore row boundaries
-            // (e.g. transformer projections); a returned reshape cannot.
-            Op::View(ViewOp::Reshape) => {
-                graph.outputs.iter().any(|v| v.name == node.name())
-                    && info.get(input(0)).is_some_and(|source| {
-                        source
-                            .shape
-                            .iter()
-                            .any(|d| matches!(d, Dim::Symbolic { .. }))
-                            && pattern(source) != pattern(info[node.name()])
-                    })
             }
             Op::View(ViewOp::Select { axis, .. }) => {
                 variable(0, *axis)
@@ -318,11 +326,97 @@ pub(super) fn validate_bucketing(
             | Op::Arange { .. }
             | Op::Full { .. } => false,
         };
-        if unsafe_attributes || unsafe_operation {
+        // Intermediate flatten/unflatten pairs can restore row boundaries
+        // (e.g. transformer projections); a returned value must have.
+        let sources: Vec<_> = node
+            .inputs
+            .iter()
+            .filter_map(|name| info.get(name))
+            .filter(|value| {
+                let dynamic = |dim: &Dim| matches!(dim, Dim::Symbolic { .. });
+                value.shape.iter().any(dynamic)
+            })
+            .map(|value| (pattern(value), rows.get(value.name.as_str()).cloned()))
+            .collect();
+        let intact = sources.iter().all(|(own, rows)| rows.as_ref() == Some(own));
+        let mut unsafe_rows = false;
+        for value in node.node.outputs.iter().flatten() {
+            let own = pattern(value);
+            let laid_out = match &node.op {
+                _ if sources.is_empty() => Some(own.clone()),
+                Op::View(ViewOp::Reshape | ViewOp::Unsqueeze(_) | ViewOp::Squeeze(_)) => {
+                    sources[0].1.clone()
+                }
+                _ if intact => Some(own.clone()),
+                // Element-wise ops keep the rows of operands that agree.
+                Op::View(ViewOp::Alias)
+                | Op::Unary(_)
+                | Op::Binary { .. }
+                | Op::Power { .. }
+                | Op::Compare { .. }
+                | Op::Where
+                | Op::Bitwise(_)
+                | Op::Cast(_)
+                    if sources
+                        .iter()
+                        .all(|source| source.0 == own && source.1 == sources[0].1) =>
+                {
+                    sources[0].1.clone()
+                }
+                _ => None,
+            };
+            let returned = graph.outputs.iter().any(|output| output.name == value.name);
+            unsafe_rows |= returned
+                && match (&laid_out, &node.op) {
+                    (Some(laid_out), _) => *laid_out != own,
+                    // Assume the source is laid out as its shape says.
+                    (None, Op::View(ViewOp::Reshape)) => sources[0].0 != own,
+                    (None, _) => false,
+                };
+            if let Some(laid_out) = laid_out {
+                rows.insert(&value.name, laid_out);
+            }
+        }
+        if unsafe_attributes || unsafe_operation || unsafe_rows {
             return Err(CompileError::InvalidOp { op: node.node.op.clone(), message: "bucket padding can change this operation's result; compile exact shapes instead".into() });
         }
     }
     Ok(())
+}
+
+/// What `name` holds on padded elements, when it derives from a graph input,
+/// padded with zeros, through element-wise ops of that input alone.
+fn padding_value(
+    name: &str,
+    graph: &Graph,
+    producers: &HashMap<&str, &Resolved<'_>>,
+) -> Option<f64> {
+    let Some(node) = producers.get(name) else {
+        let input = graph.inputs.iter().any(|input| input.name == name);
+        return input.then_some(0.0);
+    };
+    let value = |node: &Resolved| padding_value(node.inputs[0], graph, producers);
+    let bool = |value: bool| f64::from(u8::from(value));
+    match node.op {
+        Op::View(_) | Op::Cast(_) => value(node),
+        Op::Bitwise(BitwiseKind::Not) => value(node).map(|value| bool(value == 0.0)),
+        Op::Compare {
+            kind,
+            scalar: Some(scalar),
+        } => value(node).map(|value| {
+            let scalar = scalar.as_f64();
+            bool(match kind {
+                CompareKind::Eq => value == scalar,
+                CompareKind::Ne => value != scalar,
+                CompareKind::Lt => value < scalar,
+                CompareKind::Le => value <= scalar,
+                CompareKind::Gt => value > scalar,
+                CompareKind::Ge => value >= scalar,
+            })
+        }),
+        Op::Full { value, .. } => Some(value.as_f64()),
+        _ => None,
+    }
 }
 
 fn contains_symbol(attr: &Attr) -> bool {

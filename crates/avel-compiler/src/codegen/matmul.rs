@@ -55,7 +55,8 @@ fn combine(io: &Io, bias: bool, beta: f32, alpha: f32, at: &dyn Fn(&View) -> Str
 }
 
 /// A matmul staged through workgroup memory: each workgroup computes a
-/// square tile of one batch entry, the batch being the third dispatch axis.
+/// square tile of one batch entry. The batch is the third dispatch axis, or
+/// is folded into the others when it exceeds the limit of one.
 pub(super) fn tiled_matmul(
     io: Io,
     beta: f32,
@@ -73,11 +74,24 @@ pub(super) fn tiled_matmul(
     );
     let batch = Batch::new(output);
     let columns = n.div_ceil(u64::from(tile));
-    let groups = columns * m.div_ceil(u64::from(tile));
-    let gx = groups.min(MAX_WORKGROUPS);
+    let blocks = columns * m.div_ceil(u64::from(tile));
+    let batches = batch.count();
+    let (groups, slices, entry, block) = if batches <= MAX_WORKGROUPS {
+        (blocks, batches, "group.z".to_owned(), "index".to_owned())
+    } else {
+        (
+            blocks * batches,
+            1,
+            format!("index / {blocks}u"),
+            format!("index % {blocks}u"),
+        )
+    };
     let at = |view: &View| batch.at(view, "row", "col");
     let value = combine(&io, bias, beta, alpha, &at);
     let store = io.store(&at(output), &value, &at);
+    // Before `helpers()`: reading through a prologue may add some.
+    let left = io.operand(&io.read(0, &batch.at(lhs, "row", "ak")));
+    let right = io.operand(&io.read(1, &batch.at(rhs, "bk", "col")));
     let wgsl = wgsl!(
         "tiled_matmul.wgsl",
         declarations = io.declarations(),
@@ -88,21 +102,21 @@ pub(super) fn tiled_matmul(
         inner = inner,
         area = tile * tile,
         tile = tile,
-        gx = gx,
+        max_workgroups = MAX_WORKGROUPS,
         groups = groups,
+        block = block,
         columns = columns,
-        batch = batch.coordinates("group.z"),
+        batch = batch.coordinates(&entry),
         ty = io.operand_type(),
-        lhs = io.operand(&io.read(0, &batch.at(lhs, "row", "ak"))),
-        rhs = io.operand(&io.read(1, &batch.at(rhs, "bk", "col"))),
+        lhs = left,
+        rhs = right,
         product = io.accumulate_product(
             &format!("a[local.y * {tile}u + k]"),
             &format!("b[k * {tile}u + local.x]"),
         ),
         store = store,
     );
-    let workgroups = [gx as u32, groups.div_ceil(gx) as u32, batch.count() as u32];
-    (wgsl, workgroups)
+    (wgsl, super::reduction::row_workgroups(groups, slices))
 }
 
 /// One invocation per output element, looping over the inner dimension.

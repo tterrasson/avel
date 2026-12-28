@@ -51,8 +51,7 @@ use crate::plan::Shader;
 use crate::view::{View, row_major_strides};
 
 const ENTRY_POINT: &str = "main";
-/// A finite score low enough to mask a position out: `f32::MIN` does not
-/// round-trip through its shortest decimal form, so spell a safe literal.
+/// A finite score low enough to mask a position out.
 const LOWEST: f32 = -3.4e38;
 const WORKGROUP_SIZE: u64 = 64;
 /// The WebGPU minimum for `maxComputeWorkgroupsPerDimension`.
@@ -70,6 +69,8 @@ const MATH: &str = include_str!("codegen/wgsl/math.wgsl");
 const TRIG: &str = include_str!("codegen/wgsl/trig.wgsl");
 const POWER: &str = include_str!("codegen/wgsl/power.wgsl");
 const EXTREMA: &str = include_str!("codegen/wgsl/extrema.wgsl");
+const DIFFERENCE: &str = include_str!("codegen/wgsl/difference.wgsl");
+const NON_ZERO: &str = include_str!("codegen/wgsl/non_zero.wgsl");
 const SIGMOID: &str = include_str!("codegen/wgsl/sigmoid.wgsl");
 
 /// How a buffer is bound. Arena buffers are bound `read_write` even when only
@@ -675,6 +676,10 @@ fn workgroups(elements: u64) -> [u32; 3] {
 fn float(value: f32) -> String {
     if !value.is_finite() {
         format!("avel_bits({:#010x}u)", value.to_bits())
+    } else if value.abs() == f32::MAX {
+        // Its shortest decimal form rounds above the maximum, which WGSL
+        // rejects. As an f64, it prints with enough digits not to.
+        format!("({:?})", f64::from(value))
     } else if value.is_sign_negative() {
         format!("({value:?})")
     } else {
@@ -808,6 +813,7 @@ fn render(
                 UnaryFn::Not => return format!("(!{operand})"),
                 UnaryFn::Neg => return format!("(-({operand}))"),
                 UnaryFn::Reciprocal => return format!("(1.0 / ({operand}))"),
+                UnaryFn::NonZero => (NON_ZERO, "avel_non_zero"),
                 UnaryFn::Abs => ("", "abs"),
                 UnaryFn::Sign => ("", "sign"),
                 UnaryFn::Log => (MATH, "avel_log"),
@@ -828,9 +834,16 @@ fn render(
             format!("{name}({operand})")
         }
         Expr::Binary(function, left, right) => {
+            // Lowering gives `Max`, `Min` and `Fmod` a float operand only
+            // from a scalar argument, always on the right.
+            let scalar = matches!(**right, Expr::Const(Scalar::F32(_)));
             let left = recurse(left);
             let right = recurse(right);
             let helper = match function {
+                // The builtins may drop a NaN operand, unlike PyTorch.
+                BinaryFn::Max if scalar => Some((EXTREMA, "avel_max")),
+                BinaryFn::Min if scalar => Some((EXTREMA, "avel_min")),
+                BinaryFn::Fmod if scalar => Some((MATH, "avel_fmod")),
                 BinaryFn::MaximumF32 => Some((EXTREMA, "avel_max")),
                 BinaryFn::MinimumF32 => Some((EXTREMA, "avel_min")),
                 BinaryFn::Pow => Some((POWER, "avel_pow")),

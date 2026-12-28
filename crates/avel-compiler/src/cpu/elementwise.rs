@@ -1,6 +1,10 @@
 use super::*;
 use crate::kernel::{BinaryFn, Expr, Scalar, ScalarType, UnaryFn};
 
+/// Elements an expression evaluates at once: enough to spread the cost of
+/// walking its tree, few enough to keep one block per level on the stack.
+const BLOCK: usize = 64;
+
 pub(super) enum Expression {
     Copy,
     Fill(u32),
@@ -18,9 +22,15 @@ pub(super) enum Eval {
 }
 
 impl Expression {
-    pub(super) fn new(expr: Expr, inputs: &[Tensor], shape: &[u64]) -> Self {
+    pub(super) fn new(expr: Expr, inputs: &[Tensor], output: &Tensor, shape: &[u64]) -> Self {
         match expr {
-            Expr::Input(0) if !matches!(inputs[0].dtype, Dtype::Bool | Dtype::I8) => Self::Copy,
+            Expr::Input(0)
+                if inputs[0].index.contiguous
+                    && output.index.contiguous
+                    && !matches!(inputs[0].dtype, Dtype::Bool | Dtype::I8) =>
+            {
+                Self::Copy
+            }
             Expr::Const(value) => Self::Fill(word(value)),
             expr => Self::Evaluate(Eval::new(expr, &|i| ScalarType::of(inputs[i].dtype), shape)),
         }
@@ -29,7 +39,7 @@ impl Expression {
     pub(super) fn run(&self, memory: &mut Memory, inputs: &[Tensor], output: &Tensor) {
         let count = output.index.count;
         match self {
-            Self::Copy if inputs[0].index.contiguous && output.index.contiguous => {
+            Self::Copy => {
                 let source = &inputs[0];
                 let Buffer::Arena(target) = &memory.buffers[output.buffer] else {
                     unreachable!()
@@ -44,17 +54,15 @@ impl Expression {
                         .copy_from_slice(&words[source.offset..source.offset + count]),
                 }
             }
-            Self::Copy => {
-                for index in 0..count {
-                    output.put(memory, index, inputs[0].get(memory, index));
-                }
-            }
             Self::Fill(value) => {
                 memory.write(output.buffer)[output.offset..output.offset + count].fill(*value);
             }
             Self::Evaluate(expr) => {
-                for index in 0..count {
-                    output.put(memory, index, expr.eval(memory, inputs, index));
+                let mut block = [0; BLOCK];
+                for start in (0..count).step_by(BLOCK) {
+                    let values = &mut block[..BLOCK.min(count - start)];
+                    expr.eval(memory, inputs, start, values);
+                    output.store(memory, start, values);
                 }
             }
         }
@@ -75,6 +83,9 @@ impl Eval {
             Expr::Cast(to, operand) => {
                 Self::Cast(operand.ty(input, ScalarType::F32), to, build(operand))
             }
+            Expr::Unary(UnaryFn::NonZero, operand) => {
+                Self::Cast(ScalarType::F32, ScalarType::Bool, build(operand))
+            }
             Expr::Unary(op, operand) => {
                 Self::Unary(op, operand.ty(input, ScalarType::F32), build(operand))
             }
@@ -85,48 +96,86 @@ impl Eval {
         }
     }
 
-    fn eval(&self, memory: &Memory, inputs: &[Tensor], index: usize) -> u32 {
+    /// Evaluates the elements from logical index `start` into `values`.
+    fn eval(&self, memory: &Memory, inputs: &[Tensor], start: usize, values: &mut [u32]) {
         use ScalarType::{Bool, F32, I32};
-        let eval = |expr: &Self| expr.eval(memory, inputs, index);
+        let eval = |expr: &Self, values: &mut [u32]| expr.eval(memory, inputs, start, values);
         match self {
             Self::Input(i) => {
                 let input = &inputs[*i];
-                let value = input.get(memory, index);
+                input.load(memory, start, values);
                 if input.dtype == Dtype::Bool {
-                    u32::from(value != 0)
-                } else {
-                    value
+                    map(values, |value| u32::from(value != 0));
                 }
             }
-            Self::Constant(value) => *value,
-            Self::Index { stride, size } => (index / stride % size) as u32,
+            Self::Constant(value) => values.fill(*value),
+            Self::Index { stride, size } => {
+                for (index, value) in (start..).zip(values) {
+                    *value = (index / stride % size) as u32;
+                }
+            }
             Self::Cast(from, to, expr) => {
-                let value = eval(expr);
+                eval(expr, values);
                 match (from, to) {
-                    (F32, I32) => f32::from_bits(value) as i32 as u32,
-                    (F32, Bool) => u32::from(f32::from_bits(value) != 0.0),
-                    (I32 | Bool, F32) => (value as i32 as f32).to_bits(),
-                    (I32, Bool) => u32::from(value != 0),
-                    _ => value,
+                    (F32, I32) => map(values, |value| f32::from_bits(value) as i32 as u32),
+                    (F32, Bool) => map(values, |value| u32::from(f32::from_bits(value) != 0.0)),
+                    (I32 | Bool, F32) => map(values, |value| (value as i32 as f32).to_bits()),
+                    (I32, Bool) => map(values, |value| u32::from(value != 0)),
+                    _ => {}
                 }
             }
-            Self::Unary(op, F32, expr) => unary(*op, f32::from_bits(eval(expr))).to_bits(),
-            Self::Unary(op, _, expr) => {
-                let x = eval(expr) as i32;
-                match op {
-                    UnaryFn::Abs => x.wrapping_abs() as u32,
-                    UnaryFn::Neg => x.wrapping_neg() as u32,
-                    UnaryFn::Sign => x.signum() as u32,
-                    UnaryFn::Not => u32::from(x == 0),
-                    _ => unreachable!("lowering types float functions"),
+            Self::Unary(op, ty, expr) => {
+                eval(expr, values);
+                if *ty == F32 {
+                    map(values, |x| unary(*op, f32::from_bits(x)).to_bits());
+                } else {
+                    map(values, |x| int_unary(*op, x as i32));
                 }
             }
-            Self::Binary(op, F32, lhs, rhs) => {
-                float_binary(*op, f32::from_bits(eval(lhs)), f32::from_bits(eval(rhs)))
+            Self::Binary(op, ty, lhs, rhs) => {
+                let mut block = [0; BLOCK];
+                let operands = &mut block[..values.len()];
+                eval(lhs, values);
+                eval(rhs, operands);
+                if *ty == F32 {
+                    zip(values, operands, |x, y| {
+                        float_binary(*op, f32::from_bits(x), f32::from_bits(y))
+                    });
+                } else {
+                    zip(values, operands, |x, y| int_binary(*op, x as i32, y as i32));
+                }
             }
-            Self::Binary(op, _, lhs, rhs) => int_binary(*op, eval(lhs) as i32, eval(rhs) as i32),
-            Self::Select(cond, yes, no) => eval(if eval(cond) != 0 { yes } else { no }),
+            Self::Select(cond, yes, no) => {
+                let mut conditions = [0; BLOCK];
+                let mut block = [0; BLOCK];
+                let (conditions, others) =
+                    (&mut conditions[..values.len()], &mut block[..values.len()]);
+                eval(cond, conditions);
+                eval(yes, values);
+                eval(no, others);
+                for ((value, &other), &condition) in
+                    values.iter_mut().zip(&*others).zip(&*conditions)
+                {
+                    if condition == 0 {
+                        *value = other;
+                    }
+                }
+            }
         }
+    }
+}
+
+#[inline]
+fn map(values: &mut [u32], f: impl Fn(u32) -> u32) {
+    for value in values {
+        *value = f(*value);
+    }
+}
+
+#[inline]
+fn zip(values: &mut [u32], operands: &[u32], f: impl Fn(u32, u32) -> u32) {
+    for (value, &operand) in values.iter_mut().zip(operands) {
+        *value = f(*value, operand);
     }
 }
 
@@ -151,6 +200,7 @@ fn erf(x: f32) -> f32 {
     (1.0 - p * (-a * a).exp()).copysign(x)
 }
 
+#[inline]
 fn unary(op: UnaryFn, x: f32) -> f32 {
     match op {
         UnaryFn::Gelu => 0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2)),
@@ -174,26 +224,36 @@ fn unary(op: UnaryFn, x: f32) -> f32 {
         UnaryFn::Ceil => x.ceil(),
         UnaryFn::Round => x.round_ties_even(),
         UnaryFn::Trunc => x.trunc(),
-        UnaryFn::Not => unreachable!("lowering types logical not"),
+        UnaryFn::Not | UnaryFn::NonZero => unreachable!("they compute no float"),
     }
 }
 
+#[inline]
+fn int_unary(op: UnaryFn, x: i32) -> u32 {
+    match op {
+        UnaryFn::Abs => x.wrapping_abs() as u32,
+        UnaryFn::Neg => x.wrapping_neg() as u32,
+        UnaryFn::Sign => x.signum() as u32,
+        UnaryFn::Not => u32::from(x == 0),
+        _ => unreachable!("lowering types float functions"),
+    }
+}
+
+#[inline]
 fn float_binary(op: BinaryFn, x: f32, y: f32) -> u32 {
     let value = match op {
         BinaryFn::Add => x + y,
         BinaryFn::Sub => x - y,
         BinaryFn::Mul => x * y,
         BinaryFn::Div => x / y,
-        BinaryFn::Max => x.max(y),
-        BinaryFn::Min => x.min(y),
-        BinaryFn::MaximumF32 => {
+        BinaryFn::Max | BinaryFn::MaximumF32 => {
             if y > x || y.is_nan() {
                 y
             } else {
                 x
             }
         }
-        BinaryFn::MinimumF32 => {
+        BinaryFn::Min | BinaryFn::MinimumF32 => {
             if y < x || y.is_nan() {
                 y
             } else {
@@ -222,6 +282,7 @@ fn float_binary(op: BinaryFn, x: f32, y: f32) -> u32 {
     value.to_bits()
 }
 
+#[inline]
 fn int_binary(op: BinaryFn, x: i32, y: i32) -> u32 {
     let value = match op {
         BinaryFn::Add => x.wrapping_add(y),

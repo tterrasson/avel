@@ -1,7 +1,7 @@
 use super::*;
 #[allow(unused_imports)]
 use crate::kernel::Scalar;
-use crate::kernel::{Epilogue, conv_path};
+use crate::kernel::{Epilogue, Prologue, conv_path};
 use crate::ops::{Convolution, Pool};
 use crate::view::Layout;
 
@@ -829,7 +829,7 @@ fn cooperative_reductions_are_valid() {
                 ],
                 View::dense(2, vec![2, 768], Layout::RowMajor),
             );
-            assert_eq!(wgsl.contains("let mean = 0.0;"), rms, "{wgsl}");
+            assert_eq!(wgsl.contains("let mean ="), !rms, "{wgsl}");
         }
     }
     // Serial RMS norm.
@@ -1041,4 +1041,97 @@ fn validates_order_and_generation_kernels() {
         let (shader, _) = generate(&node, &storage);
         check(&shader.wgsl);
     }
+}
+
+#[test]
+fn literals_cover_the_whole_f32_range() {
+    for value in [f32::MAX, f32::MIN, f32::MIN_POSITIVE, 1.0e-30, 65504.0] {
+        let literal = float(value);
+        let literal = literal.trim_matches(['(', ')']);
+        // WGSL parses literals as f64 and rejects any above the f32 maximum.
+        let exact = literal.parse::<f64>().unwrap();
+        assert!(exact.abs() <= f64::from(f32::MAX), "{literal}");
+        assert_eq!(exact as f32, value, "{literal}");
+        element_wise(
+            Expr::binary(BinaryFn::Mul, Expr::Input(0), Expr::f32(value)),
+            vec![dense(&[3])],
+            dense(&[3]),
+        );
+    }
+}
+
+#[test]
+fn bounds_and_float_remainders_use_exact_helpers() {
+    let shader = |function, constant| {
+        let expr = Expr::binary(function, Expr::Input(0), Expr::Const(constant));
+        let ty = constant.ty();
+        typed(expr, &[ty, ty])
+    };
+    // The WGSL builtins may drop a NaN operand.
+    assert!(shader(BinaryFn::Max, Scalar::F32(0.0)).contains("avel_max(in0[k], 0.0)"));
+    assert!(shader(BinaryFn::Min, Scalar::F32(6.0)).contains("avel_min(in0[k], 6.0)"));
+    assert!(!shader(BinaryFn::Max, Scalar::I32(0)).contains("avel_max"));
+    // `%` on floats rounds the quotient.
+    assert!(shader(BinaryFn::Fmod, Scalar::F32(3.0)).contains("avel_fmod(in0[k], 3.0)"));
+    assert!(shader(BinaryFn::RemainderF32, Scalar::F32(3.0)).contains("avel_remainder_f32("));
+    assert!(shader(BinaryFn::Fmod, Scalar::I32(3)).contains(" % 3i"));
+}
+
+#[test]
+fn tiled_matmuls_dispatch_batches_past_the_workgroup_limit() {
+    let node = KernelNode::new(
+        Kernel::TiledMatmul {
+            beta: 0.0,
+            alpha: 1.0,
+            bias: false,
+            tile: 8,
+        },
+        vec![
+            dense(&[70_000, 2, 3]),
+            View::dense(1, vec![70_000, 3, 20], Layout::RowMajor),
+        ],
+        View::dense(2, vec![70_000, 2, 20], Layout::RowMajor),
+        "bmm",
+    );
+    let (shader, workgroups) = generate(&node, &|_| Storage::default());
+    check(&shader.wgsl);
+    assert!(
+        workgroups
+            .iter()
+            .all(|&count| u64::from(count) <= MAX_WORKGROUPS)
+    );
+    // Three tiles of 8 columns per product.
+    let dispatched: u64 = workgroups.iter().map(|&count| u64::from(count)).product();
+    assert!(dispatched >= 3 * 70_000, "{workgroups:?}");
+}
+
+#[test]
+fn tiled_matmuls_declare_the_helpers_of_their_prologues() {
+    // `MaximumF32` needs a helper whatever its operands.
+    let source = View::dense(3, vec![4, 5], Layout::RowMajor);
+    let mut node = KernelNode::new(
+        Kernel::TiledMatmul {
+            beta: 0.0,
+            alpha: 1.0,
+            bias: false,
+            tile: 8,
+        },
+        vec![source.clone(), View::dense(1, vec![5, 6], Layout::RowMajor)],
+        View::dense(2, vec![4, 6], Layout::RowMajor),
+        "mm",
+    );
+    node.prologues = vec![
+        Some(Prologue {
+            kind: PrologueKind::ElementWise(Expr::binary(
+                BinaryFn::MaximumF32,
+                Expr::Input(0),
+                Expr::Input(1),
+            )),
+            inputs: vec![dense(&[4, 5]), View::dense(4, vec![4, 5], Layout::RowMajor)],
+            source,
+        }),
+        None,
+    ];
+    let (shader, _) = generate(&node, &|_| Storage::default());
+    check(&shader.wgsl);
 }

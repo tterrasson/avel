@@ -95,7 +95,7 @@ pub(super) fn reduction(
 }
 
 /// One workgroup per row, up to `MAX_WORKGROUPS` per dispatch axis, and one
-/// per slice along the third axis.
+/// set of them per slice along the third axis.
 pub(super) fn row_workgroups(rows: u64, split: u64) -> [u32; 3] {
     [
         rows.min(MAX_WORKGROUPS) as u32,

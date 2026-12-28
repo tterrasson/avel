@@ -171,28 +171,39 @@ pub(super) fn row_kernel(
             )
         }
         RowKind::Variance { correction } => {
-            io.add_helper(include_str!("wgsl/welford.wgsl"));
-            let update = format!("acc = welford_add(acc, {read});");
+            let total = |sum: &str| match lanes {
+                Some(_) => format!("workgroup_sum({sum}, lane)"),
+                None => sum.to_owned(),
+            };
+            if let Some(lanes) = lanes {
+                io.add_helper(&workgroup_sum(lanes, false));
+            }
+            io.add_helper(DIFFERENCE);
             let divisor = (depth as f64 - f64::from(correction)).max(0.0) as f32;
             let result = if divisor == 0.0 {
                 io.add_helper(FLOAT_BITS);
                 io.add_helper(EXTREMA);
-                "select(avel_bits(0x7f800000u), avel_bits(0x7fc00000u), total.m2 == 0.0 || avel_is_nan(total.m2))".to_owned()
+                "select(avel_bits(0x7f800000u), avel_bits(0x7fc00000u), total == 0.0 || avel_is_nan(total))".to_owned()
             } else {
-                format!("total.m2 / {}", float(divisor))
+                format!("total / {}", float(divisor))
             };
-            aggregate(
-                &io,
-                lanes,
-                first,
-                step,
-                depth,
-                &base,
-                &out_base,
-                "RowState(0.0, 0.0, 0.0)",
-                &update,
-                &result,
-                "",
+            let step = format!("{step}u");
+            wgsl!(
+                "variance.wgsl",
+                base = base,
+                mean = mean("r", first, &step, depth, &read, &total("sum")),
+                first = first,
+                depth = depth,
+                step = step,
+                centered = centered(&read),
+                squares = total("squares"),
+                owner = if lanes.is_some() {
+                    "lane == 0u"
+                } else {
+                    "true"
+                },
+                out_index = out_base,
+                store = io.store_k(&result),
             )
         }
         RowKind::Any | RowKind::Product { .. } => {
@@ -208,7 +219,10 @@ pub(super) fn row_kernel(
                 (_, ScalarType::I32) => ("1", "*"),
             };
             let read = match (ty, io.ty(0)) {
-                (ScalarType::Bool, ScalarType::F32) => format!("({read} != 0.0)"),
+                (ScalarType::Bool, ScalarType::F32) => {
+                    io.add_helper(NON_ZERO);
+                    format!("avel_non_zero({read})")
+                }
                 (ScalarType::Bool, ScalarType::I32) => format!("({read} != 0)"),
                 _ => format!("{}({read})", ty.wgsl()),
             };
@@ -276,6 +290,34 @@ fn combine(a: RowState, b: RowState) -> RowState {{ return a {operator} b; }}",
             (wgsl, row_workgroups(rows.count, 1))
         }
     }
+}
+
+/// Declares `mean`, the mean of a row of `depth` elements relative to its
+/// `origin`. `read` loads the element at `index`, and `sum` totals the lanes.
+pub(super) fn mean(
+    index: &str,
+    first: &str,
+    step: &str,
+    depth: u64,
+    read: &str,
+    sum: &str,
+) -> String {
+    wgsl!(
+        "row_mean.wgsl",
+        index = index,
+        first = first,
+        step = step,
+        depth = depth,
+        read = read,
+        sum = sum,
+        depth_f32 = float(depth as f32),
+    )
+}
+
+/// The distance from the mean of its row of the element `read` loads. Like the
+/// code of `mean`, needs the `DIFFERENCE` helper.
+pub(super) fn centered(read: &str) -> String {
+    format!("(avel_difference({read}, origin) - mean)")
 }
 
 fn tree(lanes: u32, ty: &str, combine: &str) -> String {

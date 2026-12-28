@@ -1,6 +1,6 @@
 use super::*;
 use crate::kernel::reduce_strategy;
-use crate::ops::{Movement, PadMode};
+use crate::ops::{Movement, PadMode, Resize, ResizeMode};
 
 /// A typed constant for a scalar argument.
 fn constant(value: f64, ty: ScalarType) -> Result<Expr, String> {
@@ -19,9 +19,10 @@ fn constant(value: f64, ty: ScalarType) -> Result<Expr, String> {
 
 /// `expr`, of type `from`, converted to `to`.
 fn convert(expr: Expr, from: ScalarType, to: ScalarType) -> Expr {
-    match from == to {
-        true => expr,
-        false => Expr::cast(to, expr),
+    match (from, to) {
+        _ if from == to => expr,
+        (ScalarType::F32, ScalarType::Bool) => Expr::unary(UnaryFn::NonZero, expr),
+        _ => Expr::cast(to, expr),
     }
 }
 
@@ -275,6 +276,11 @@ pub(super) fn lower<'a>(
                 (false, ScalarType::F32, _) => Expr::binary(BinaryFn::Pow, x, literal(number)?),
                 (false, _, _) => Expr::binary(BinaryFn::PowI32, x, literal(number)?),
             };
+            // A constant reads nothing, and its shader must not bind an input.
+            let inputs = match expr {
+                Expr::Const(_) => Vec::new(),
+                _ => inputs,
+            };
             builder.emit(Kernel::ElementWise(expr), inputs, output.clone(), name);
         }
         &Op::Compare { kind, scalar } => {
@@ -353,7 +359,7 @@ pub(super) fn lower<'a>(
             builder.emit(Kernel::ElementWise(expr), views, output.clone(), name);
         }
         &Op::Cast(target) => {
-            let expr = Expr::cast(ScalarType::of(target), x);
+            let expr = convert(x, ScalarType::of(dtypes[0]), ScalarType::of(target));
             let input = inputs[0].clone();
             builder.emit(Kernel::ElementWise(expr), vec![input], output.clone(), name);
         }
@@ -378,6 +384,8 @@ pub(super) fn lower<'a>(
         &Op::Matmul { beta, alpha, bias } => {
             let operands = usize::from(bias);
             let mut views = vec![inputs[operands].clone(), inputs[operands + 1].clone()];
+            // As in PyTorch, a zero `beta` ignores the bias, even its NaNs.
+            let bias = bias && beta != 0.0;
             if bias {
                 views.push(inputs[0].broadcast_to(&shape));
             }
@@ -700,6 +708,14 @@ fn movement_view(kind: &Movement, input: &View, shape: &[u64]) -> Option<View> {
         Movement::Roll { shifts, .. } if shifts.iter().all(|&(_, shift)| shift == 0) => {
             Some(input.clone())
         }
+        // PyTorch resamples a bicubic resize by an explicit scale even when the
+        // size rounds down to the same one; other modes copy.
+        Movement::Resize(Resize {
+            mode: ResizeMode::Bicubic {
+                align_corners: false,
+            },
+            scales: Some(scales),
+        }) if *scales != [1.0; 2] => None,
         Movement::Resize(_) | Movement::AdaptiveAverage if input.shape == shape => {
             Some(input.clone())
         }
@@ -1123,23 +1139,26 @@ fn fold_output_affine(
     Ok(Some(node.output.clone()))
 }
 
-/// Turn a spatial pad read only by a convolution into an address calculation
-/// in its GEMM load. A symmetric zero pad can use the convolution's own guard.
-pub(super) fn fold_padding(graph: &Graph, builder: &mut Builder) -> Result<(), CompileError> {
-    let mut protected = HashSet::new();
-    for name in graph
+/// The buffers behind the graph outputs and state updates: read after every
+/// kernel, through the views `builder` holds for them.
+fn returned_buffers(graph: &Graph, builder: &Builder) -> Result<HashSet<usize>, CompileError> {
+    let updates = graph
+        .parameters
+        .iter()
+        .filter_map(|parameter| parameter.update.as_deref());
+    graph
         .outputs
         .iter()
         .map(|output| output.name.as_str())
-        .chain(
-            graph
-                .parameters
-                .iter()
-                .filter_map(|parameter| parameter.update.as_deref()),
-        )
-    {
-        protected.insert(builder.lookup(name)?.view.buffer);
-    }
+        .chain(updates)
+        .map(|name| Ok(builder.lookup(name)?.view.buffer))
+        .collect()
+}
+
+/// Turn a spatial pad read only by a convolution into an address calculation
+/// in its GEMM load. A symmetric zero pad can use the convolution's own guard.
+pub(super) fn fold_padding(graph: &Graph, builder: &mut Builder) -> Result<(), CompileError> {
+    let returned = returned_buffers(graph, builder)?;
     let mut readers = HashMap::<usize, usize>::new();
     let mut pads = HashMap::new();
     for node in builder.prepare.iter().chain(&builder.kernels) {
@@ -1150,7 +1169,7 @@ pub(super) fn fold_padding(graph: &Graph, builder: &mut Builder) -> Result<(), C
             kind: Movement::Pad(pad),
             ..
         } = &node.kernel
-            && !protected.contains(&node.output.buffer)
+            && !returned.contains(&node.output.buffer)
             && !matches!(pad.mode, PadMode::Constant(value) if value.as_f64() != 0.0)
             && pad.widths.len() >= 3
             && pad.widths[..2] == [(0, 0); 2]
@@ -1221,9 +1240,10 @@ pub(super) fn fold_padding(graph: &Graph, builder: &mut Builder) -> Result<(), C
 /// Stores the constant weights of GEMM convolutions with output channels
 /// innermost: neighbouring invocations compute neighbouring output channels,
 /// so they read neighbouring weights. A weight computed when the plan is
-/// created, such as one folded from a batch norm, is written packed directly;
-/// others are copied once.
-pub(super) fn pack_weights(builder: &mut Builder) -> Result<(), CompileError> {
+/// created, such as one folded from a batch norm, is written packed directly
+/// when nothing else reads it; others are copied once.
+pub(super) fn pack_weights(graph: &Graph, builder: &mut Builder) -> Result<(), CompileError> {
+    let returned = returned_buffers(graph, builder)?;
     for index in 0..builder.kernels.len() {
         let node = &builder.kernels[index];
         let Kernel::Convolution {
@@ -1268,7 +1288,7 @@ pub(super) fn pack_weights(builder: &mut Builder) -> Result<(), CompileError> {
             node.output == weight && matches!(node.kernel, Kernel::ElementWise(_))
         });
         let packed = match producer {
-            Some(producer) if readers == 1 => {
+            Some(producer) if readers == 1 && !returned.contains(&weight.buffer) => {
                 builder.prepare[producer].output.strides = packed_strides.clone();
                 View {
                     strides: packed_strides,

@@ -43,8 +43,35 @@ fn avel_round_even(x: f32) -> f32 {
     return bitcast<f32>(bitcast<u32>(rounded) | (bitcast<u32>(x) & 0x80000000u));
 }
 
+// The % operator rounds x / y, so its error grows with the quotient. Subtract
+// multiples of y by powers of two instead: every step is exact.
+fn avel_fmod(x: f32, y: f32) -> f32 {
+    let divisor = abs(y);
+    let limit = bitcast<u32>(divisor);
+    var r = abs(x);
+    if (bitcast<u32>(r) >= 0x7f800000u || limit > 0x7f800000u || limit == 0u) {
+        return avel_bits(0x7fc00000u);
+    }
+    let subnormal = limit < 0x00800000u;
+    var mantissa = limit & 0x007fffffu;
+    var stop = limit;
+    if (subnormal) {
+        mantissa = (limit << (countLeadingZeros(limit) - 8u)) & 0x007fffffu;
+        stop = 0x01000000u;
+    }
+    while (bitcast<u32>(r) >= stop) {
+        // y scaled to the exponent of r, or to the one below.
+        let scaled = bitcast<f32>((bitcast<u32>(r) & 0x7f800000u) | mantissa);
+        r -= select(scaled, scaled * 0.5, scaled > r);
+    }
+    if (subnormal) {
+        r = bitcast<f32>(bitcast<u32>(r) % limit);
+    }
+    return bitcast<f32>(bitcast<u32>(r) | (bitcast<u32>(x) & 0x80000000u));
+}
+
 fn avel_remainder_f32(x: f32, y: f32) -> f32 {
-    let r = x % y;
+    let r = avel_fmod(x, y);
     return select(r, r + y, r != 0.0 && ((r < 0.0) != (y < 0.0)));
 }
 

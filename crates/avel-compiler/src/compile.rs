@@ -337,7 +337,7 @@ pub fn compile(graph: &Graph, options: &CompileOptions) -> Result<Plan, CompileE
         }
     }
     fold_padding(graph, &mut builder)?;
-    pack_weights(&mut builder)?;
+    pack_weights(graph, &mut builder)?;
     tile_convolutions(&mut builder, options)?;
     plan_reductions(&mut builder, options)?;
     // Even an identity/view output must execute its texture prologue.
