@@ -319,7 +319,7 @@ fn absorb(producer: KernelNode, consumer: KernelNode) -> KernelNode {
         .map(|view| (view.buffer != buffer).then(|| push(&mut inputs, view)))
         .collect();
     let expr = outer.substitute(
-        &|index| kept[index].map_or_else(|| Expr::Acc, Expr::Input),
+        &|index| kept[index].map_or(Expr::Acc, Expr::Input),
         &Expr::Acc,
     );
     KernelNode {
