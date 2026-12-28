@@ -18,8 +18,12 @@
   "files": [
     "dist"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "prepublishOnly": "cd ../.. && bun run check:npm",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },

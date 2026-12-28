@@ -16,8 +16,12 @@
     }
   },
   "files": ["dist", "wasm"],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "prepublishOnly": "cd ../.. && bun run check:npm",
     "test": "bun test",
     "test:browser": "bun browser/run-validation.ts",
     "bench:browser": "bun browser/run-bench.ts",
