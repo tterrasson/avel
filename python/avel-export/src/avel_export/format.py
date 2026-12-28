@@ -108,4 +108,4 @@ class Graph:
         }
 
     def write(self, path: Path) -> None:
-        path.write_text(json.dumps(self.to_json(), indent=2) + "\n")
+        path.write_text(json.dumps(self.to_json(), indent=2, allow_nan=False) + "\n")

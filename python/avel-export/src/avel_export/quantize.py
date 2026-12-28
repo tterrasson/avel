@@ -18,7 +18,9 @@ def quantize_weights(
         for slot, name in enumerate(node.inputs):
             if name is not None:
                 uses[name].append((node, slot))
-    outputs = {output.name for output in graph.outputs}
+    # Values read outside the nodes, by the caller or as the next state, stay f32.
+    kept = {output.name for output in graph.outputs}
+    kept.update(param.update for param in graph.parameters if param.update is not None)
     # Aliased safetensors entries must retain a single storage format.
     tensors = Counter(param.tensor for param in graph.parameters)
     unique = set(tensors)
@@ -28,7 +30,7 @@ def quantize_weights(
 
     @cache
     def channel_axis(name: str, rank: int) -> int | None:
-        if name in outputs or not uses[name]:
+        if name in kept or not uses[name]:
             return None
         axes = set()
         for node, slot in uses[name]:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import dataclasses
-import json
 import math
 import operator
 import tempfile
@@ -14,7 +13,7 @@ from typing import Any
 import torch
 from safetensors.torch import save_file
 from torch.export import ExportedProgram
-from torch.export.graph_signature import InputKind, OutputKind
+from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.fx import Node as FxNode
 from torch.utils import _pytree
 
@@ -42,6 +41,14 @@ DTYPES = {
     torch.int64: "i64",
     torch.int8: "i8",
     torch.bool: "bool",
+}
+
+# The only arguments that may be infinite or NaN, by op: attention masks are
+# often built from an infinite fill.
+FILL_VALUES = {
+    "aten.full.default": "fill_value",
+    "aten.full_like.default": "fill_value",
+    "aten.scalar_tensor.default": "s",
 }
 
 INT32 = torch.iinfo(torch.int32)
@@ -105,9 +112,7 @@ def export(
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".avel-export-", dir=out_dir.parent) as temporary:
         staging = Path(temporary)
-        (staging / GRAPH_FILE).write_text(
-            json.dumps(graph.to_json(), indent=2, allow_nan=False) + "\n"
-        )
+        graph.write(staging / GRAPH_FILE)
         save_file(weights, staging / WEIGHTS_FILE)
         save_file(test_vectors(model, graph, example_inputs, outputs), staging / TEST_VECTORS_FILE)
         for index, inputs in enumerate(extra_test_inputs, start=1):
@@ -174,10 +179,11 @@ def check_f16(
             half(*(x.half() if x.is_floating_point() else x for x in inputs))
         )
     for index, (a, b) in enumerate(zip(actual, expected, strict=True)):
-        if not b.is_floating_point():
+        if not b.is_floating_point() or not b.numel():
             continue
-        error = (a.float() - b).abs().max().item()
-        limit = F16_ATOL + F16_RTOL * b.abs().max().item()
+        # Equal infinities do not drift, and must not make the tolerance infinite.
+        error = torch.where(a == b, 0.0, (a.float() - b).abs()).max().item()
+        limit = F16_ATOL + F16_RTOL * torch.where(b.isfinite(), b, 0.0).abs().max().item()
         if not error <= limit:
             raise ExportError(
                 f"output {index} drifts by {error:.3g} in f16, over the {limit:.3g} tolerance"
@@ -226,6 +232,8 @@ def convert(
         if spec.kind == OutputKind.BUFFER_MUTATION:
             updates[spec.target] = spec.arg.name
         elif spec.kind == OutputKind.USER_OUTPUT:
+            if not isinstance(spec.arg, TensorArgument):
+                raise ExportError(f"output {len(outputs)} is not a tensor")
             outputs.append(value_info(program, values[spec.arg.name]))
         else:
             raise ExportError(f"unsupported output `{spec.arg.name}` of kind {spec.kind.name}")
@@ -401,9 +409,8 @@ def attribute(node: FxNode, name: str, value: Any) -> Any:
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
-            # A decomposed attention mask uses scalar_tensor(-inf). Encode
-            # that literal as a string so the graph stays valid JSON.
-            if str(node.target) == "aten.scalar_tensor.default" and name == "s":
+            # As a string, so the graph stays valid JSON.
+            if FILL_VALUES.get(str(node.target)) == name:
                 return str(value)
             raise ExportError(f"argument `{name}` of `{node.name}` is not finite: {value}")
         return value

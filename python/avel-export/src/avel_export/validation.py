@@ -4,8 +4,8 @@ Each entry is a small exported model (`model.graph.json`, `model.safetensors`,
 `model.testvec.safetensors`) that the headless-Chrome harness loads, compiles,
 runs and compares against the exporter's test vectors. One case per supported
 op, over several shapes, broadcasting rules and dtypes, then whole models up
-to ResNet-18 and MobileNetV3. Kernels are f32 only for now, so non-f32 dtypes
-are negative cases that must fail to compile. Models are also validated in f16
+to ResNet-18 and MobileNetV3. Cases with `expect_error` use a dtype their op
+does not support and must fail to compile. Models are also validated in f16
 by the exporter, so the harness can run them with f16 activations.
 """
 
@@ -695,6 +695,18 @@ class Projection(nn.Module):
         return x @ self.weight
 
 
+class ReturnedWeight(nn.Module):
+    """A convolution weight computed at preparation, and also returned."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = nn.Buffer(torch.randn(8, 4, 3, 3))
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        weight = self.weight * 2
+        return F.conv2d(x, weight), weight
+
+
 class StateSwap(nn.Module):
     """Both updates read the previous state, before either buffer is replaced."""
 
@@ -1299,6 +1311,93 @@ def coverage_cases() -> list[dict[str, Any]]:
             image,
         ),
         case(
+            "nan-bounds",
+            lambda a: (
+                a.relu(),
+                a.clamp(-1, 1),
+                F.hardtanh(a),
+                a.erf(),
+                F.relu6(a * 2),
+            ),
+            torch.tensor([float("nan"), -2.0, 0.5, 3.0]),
+        ),
+        case(
+            "subnormal-truth",
+            lambda a: (a.bool(), a.any(0), a.bool().float() * 2),
+            torch.tensor([[1e-40, 0.0, -0.0], [0.0, -1e-40, 0.0]]),
+        ),
+        case(
+            "variance-non-finite",
+            lambda a: (a.var(1), a.var(0, correction=0)),
+            torch.tensor([[1.0, float("inf")], [float("inf"), 1.0], [float("nan"), 2.0]]),
+        ),
+        case(
+            "variance-offset",
+            lambda a, b: (a.std(1) * 1000, a.var(0, correction=0) * 1000, b.var(1)),
+            torch.tensor([[1000.042, 1000.064, 1000.082], [999.9, 1000.0, 1000.2]]),
+            torch.randn(2, 1167) * 0.1 + 1000,
+        ),
+        case(
+            # Farther from zero, long rows lose more digits in PyTorch than here.
+            "layer-norm-offset",
+            lambda a, b: (F.layer_norm(a, (5,)), F.layer_norm(b, (768,))),
+            torch.tensor([[3.1] * 5, [1000.0, 1000.5, 1001.0, 999.5, 1000.25]]),
+            torch.cat((torch.full((1, 768), 7.3), torch.randn(1, 768) * 0.5 + 20)),
+        ),
+        case(
+            "causal-mask-fill",
+            lambda a: (
+                a + torch.full((5, 5), float("-inf")).triu(1),
+                (a + torch.full((5, 5), float("-inf")).triu(1)).softmax(-1),
+                torch.full_like(a, float("inf")),
+            ),
+            torch.randn(5, 5),
+        ),
+        case(
+            "float-limits",
+            lambda a: (
+                F.pad(a, (1, 1), value=torch.finfo(torch.float32).min),
+                a.clamp(max=torch.finfo(torch.float32).max),
+            ),
+            torch.randn(2, 3),
+        ),
+        case(
+            "remainder-large-quotient",
+            lambda a: (a.fmod(3.0), a.remainder(3.0), a.remainder(-0.7)),
+            torch.tensor([1e10, -1e10, 1e30, 16777216.0, 5.5, -5.5, 0.0]),
+        ),
+        case(
+            "constant-power",
+            lambda a: (a.pow(0), torch.pow(1.0, a), a + a.pow(0)),
+            torch.randn(2, 3),
+        ),
+        case(
+            "addmm-zero-beta",
+            lambda bias, a, b: torch.addmm(bias, a, b, beta=0),
+            torch.full((4,), float("nan")),
+            torch.randn(3, 5),
+            torch.randn(5, 4),
+        ),
+        case(
+            "matmul-prologue-helper",
+            lambda a, b, c: torch.maximum(a, b) @ c,
+            torch.randn(16, 16),
+            torch.randn(16, 16),
+            torch.randn(16, 16),
+        ),
+        case(
+            "bmm-many-batches",
+            lambda a, b: a @ b,
+            torch.randn(70000, 2, 3),
+            torch.randn(70000, 3, 2),
+        ),
+        case(
+            # 5 * 1.15 rounds down to 5, yet PyTorch still resamples.
+            "resize-bicubic-same-size",
+            lambda a: F.interpolate(a, scale_factor=1.15, mode="bicubic", align_corners=False),
+            torch.randn(1, 2, 5, 5),
+        ),
+        case(
             "resize-nearest",
             lambda a: (
                 F.interpolate(a, size=(9, 12)),
@@ -1435,6 +1534,11 @@ def coverage_cases() -> list[dict[str, Any]]:
                 ("symmetric-zero", nn.ZeroPad2d(1)),
             ]
         ],
+        {
+            "name": "conv-returned-weight",
+            "model": ReturnedWeight(),
+            "inputs": (image,),
+        },
         {
             "name": "depthwise-reflect-padding",
             "model": nn.Conv2d(4, 8, 3, padding=1, groups=4, padding_mode="reflect"),

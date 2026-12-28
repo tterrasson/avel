@@ -528,3 +528,67 @@ def test_invalid_output_names_write_nothing(tmp_path, names, message):
     with pytest.raises(ExportError, match=message):
         export(TwoHeads(), (torch.randn(2, 4),), tmp_path / "out", output_names=names)
     assert not (tmp_path / "out").exists()
+
+
+def test_int8_keeps_weights_copied_into_state_in_f32(tmp_path):
+    class Snapshot(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.randn(4, 4))
+            self.saved = nn.Buffer(torch.zeros(4, 4))
+
+        def forward(self, x):
+            y = x @ self.weight
+            self.saved.copy_(self.weight)
+            return y
+
+    export(Snapshot(), (torch.randn(2, 4),), tmp_path, int8=True)
+    parameters = {p["tensor"]: p for p in read_graph(tmp_path)["parameters"]}
+    # The state would otherwise be updated with the raw int8 codes.
+    assert parameters["saved"]["update"] == parameters["weight"]["name"]
+    assert parameters["weight"]["dtype"] == "f32"
+
+
+@pytest.mark.parametrize("extra", [None, 3])
+def test_rejects_non_tensor_outputs(tmp_path, extra):
+    class Extra(nn.Module):
+        def forward(self, x):
+            return x * 2, extra
+
+    with pytest.raises(ExportError, match="output 1 is not a tensor"):
+        export(Extra(), (torch.randn(3),), tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+class MaskNegative(nn.Module):
+    def forward(self, x):
+        return torch.where(x > 0, x, float("-inf"))
+
+
+def test_f16_check_accepts_matching_infinities(tmp_path):
+    export(MaskNegative(), (torch.tensor([1.0, -1.0]),), tmp_path, f16=True)
+    assert read_graph(tmp_path)["f16"] is True
+
+
+def test_f16_check_rejects_drift_beside_infinities(tmp_path):
+    class Drift(nn.Module):
+        def forward(self, x):
+            return torch.where(x > 0, x + 1000 - 1000, float("-inf"))
+
+    with pytest.raises(ExportError, match="drifts by"):
+        export(Drift(), (torch.tensor([0.3, -1.0]),), tmp_path, f16=True)
+
+
+def test_encodes_non_finite_fills(tmp_path):
+    class Causal(nn.Module):
+        def forward(self, x):
+            mask = torch.full((3, 3), float("-inf")).triu(1)
+            return x + mask, torch.full_like(x, float("inf"))
+
+    export(Causal(), (torch.randn(3, 3),), tmp_path)
+    fills = {
+        node["op"]: node["attributes"]["fill_value"]
+        for node in read_graph(tmp_path)["nodes"]
+        if "fill_value" in node["attributes"]
+    }
+    assert fills == {"aten.full.default": "-inf", "aten.full_like.default": "inf"}
