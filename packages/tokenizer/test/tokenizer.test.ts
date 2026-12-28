@@ -89,4 +89,7 @@ test("decode skips registered special tokens unless asked to keep them", () => {
   });
   expect(tokenizer.decode([7, 4])).toBe("hello");
   expect(tokenizer.decode([7, 4], false)).toContain("[MASK]");
+  // Nothing generated yet decodes like a sequence of skipped tokens.
+  expect(tokenizer.decode([7])).toBe("");
+  expect(tokenizer.decode([])).toBe("");
 });

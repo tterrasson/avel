@@ -57,6 +57,7 @@ export class TextTokenizer {
 
   /** Skips special tokens unless `skipSpecialTokens` is false. */
   decode(ids: ArrayLike<number | bigint>, skipSpecialTokens = true): string {
+    if (!ids.length) return ""; // The library rejects empty sequences.
     return this.tokenizer.decode(Array.from(ids, tokenId), {
       skip_special_tokens: skipSpecialTokens,
     });
