@@ -168,6 +168,14 @@ to `runGpu`.
 `compile` call. `await model.destroy()` also releases shared parameters and
 prevents further compilation. Both wait for pending readbacks.
 
+### Device loss
+
+The browser can take the GPU away, for example after a driver reset. Every
+method that uses the device then fails with a `DeviceLostError` (`run`,
+`compile`, `resetState`, …). Models loaded on that device cannot be recovered:
+create a new runtime, then load and compile them again. `runtime.device.lost`
+resolves as soon as it happens.
+
 ## Camera and media inputs
 
 Compile an RGB image input with `media` settings, then pass a `VideoFrame` or a
@@ -406,7 +414,8 @@ reference.
 Attributes are `null`, booleans, numbers, strings, lists or objects. A symbolic
 integer is written `{"$sym": "2*s0"}` and resolved against the input shapes;
 this single-key object form is reserved. Non-finite floats are rejected at
-export.
+export, except for the values of `full`, `full_like` and `scalar_tensor`,
+written `"inf"`, `"-inf"` or `"nan"`.
 
 ## Benchmarks
 
@@ -481,9 +490,10 @@ bun run build && bun run test:browser
 ```
 
 - On machines without a GPU, set `AVEL_WEBGPU_ADAPTER=swiftshader`.
-- `AVEL_SKIP_EXTERNAL_VIDEO=1` skips the external video texture tests. GitHub
-  Actions sets it because those tests fail on its headless runner; local runs
-  include them by default.
+- `AVEL_SKIP_EXTERNAL_VIDEO=1` skips the external video texture tests, for
+  headless machines that cannot run them.
+
+CI does not run this suite: run it locally after changing kernels or the runtime.
 
 ### Benchmarking
 
