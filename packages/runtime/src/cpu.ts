@@ -8,7 +8,7 @@ import { deepFreeze, type CompileSettings } from "./model.js";
 import type { RunInput, RunOptions, TensorOutput } from "./plan.js";
 import { narrow } from "./plan-inputs.js";
 import { readParameters } from "./safetensors.js";
-import { pad, snapShapes, trim, validateShapes } from "./shapes.js";
+import { copyOutput, pad, snapShapes, storageArray, validateShapes } from "./shapes.js";
 
 type CpuModule = typeof import("../wasm/avel_cpu_wasm.js");
 interface CpuWasm {
@@ -109,10 +109,12 @@ export class CpuModel {
     validateShapes(this.graph, inputShapes, bucket);
     const key = JSON.stringify([bucket, snapShapes(this.graph, inputShapes, bucket)]);
     const cached = this.plans.get(key);
-    if (cached && !cached.destroyed) return cached;
+    if (cached) return cached;
     const execution = this.loaded.compile({ inputShapes, bucket: bucket || undefined });
     try {
-      const plan = new CpuExecutionPlan(execution, this.memory, this.graph, bucket !== 0);
+      const plan = new CpuExecutionPlan(execution, this.memory, this.graph, bucket !== 0, () =>
+        this.plans.delete(key),
+      );
       this.plans.set(key, plan);
       return plan;
     } catch (error) {
@@ -127,7 +129,6 @@ export class CpuModel {
 
   async destroy(): Promise<void> {
     for (const plan of this.plans.values()) plan.destroy();
-    this.plans.clear();
     this.loaded?.free();
     this.loaded = undefined;
   }
@@ -136,9 +137,7 @@ export class CpuModel {
 type TensorView = Float32Array<ArrayBuffer> | Int32Array<ArrayBuffer> | Uint32Array<ArrayBuffer>;
 
 function view(tensor: CpuTensor, memory: ArrayBuffer): TensorView {
-  const Type =
-    tensor.dtype === "f32" ? Float32Array : tensor.dtype === "bool" ? Uint32Array : Int32Array;
-  return new Type(memory, tensor.offset, tensor.length);
+  return new (storageArray(tensor.dtype))(memory, tensor.offset, tensor.length);
 }
 
 export class CpuExecutionPlan {
@@ -157,6 +156,7 @@ export class CpuExecutionPlan {
     private readonly memory: WebAssembly.Memory,
     private readonly graph: Graph,
     bucketed: boolean,
+    private readonly onDestroy: () => void,
   ) {
     this.execution = execution;
     const { inputs, outputs } = execution.info();
@@ -215,16 +215,16 @@ export class CpuExecutionPlan {
       const { name, dtype, shape } = this.outputInfo[i]!;
       const source = this.outputViews[i]!;
       const wanted = symbols && requestedOutputShape(this.graph, i, shape, symbols);
-      const values = wanted ? trim(source, shape, wanted) : source;
-      outputs[name] =
-        dtype === "i64" ? BigInt64Array.from(values, BigInt) : wanted ? values : values.slice();
+      outputs[name] = copyOutput(source, dtype, shape, wanted);
     }
     return outputs;
   }
 
   destroy(): void {
-    this.execution?.free();
+    if (!this.execution) return;
+    this.execution.free();
     this.execution = undefined;
+    this.onDestroy();
     this.inputViews.length = 0;
     this.outputViews.length = 0;
     this.buffer = undefined;

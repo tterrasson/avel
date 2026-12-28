@@ -21,6 +21,7 @@ test("auto selects CPU without an adapter and executes downloaded weights with s
     expect(second.relu).not.toEqual(new Float32Array([12452, 14725]));
     expect(first.relu).toEqual(new Float32Array([12452, 14725, 12452, 14725]));
     await plan.destroy();
+    expect((model as unknown as { plans: Map<string, unknown> }).plans.size).toBe(0);
     expect(await model.compile({ input: [1, 4] }, { bucket: 4 })).not.toBe(plan);
     await expect(plan.run({ input: new Float32Array(4) })).rejects.toThrow("destroyed");
   } finally {

@@ -1,10 +1,11 @@
 import type { Dispatch, Graph, Plan } from "../wasm/avel_wasm.js";
+import { assertDevice, deviceLoss, mapRead } from "./device.js";
 import { AvelError } from "./errors.js";
 import { MediaBinding } from "./media.js";
 import { PlanInputs, type RunInput } from "./plan-inputs.js";
 import { Profile } from "./profile.js";
 import { requestedOutputShape } from "./buckets.js";
-import { trim } from "./shapes.js";
+import { copyOutput, storageArray } from "./shapes.js";
 
 export type { RunInput } from "./plan-inputs.js";
 /**
@@ -74,6 +75,7 @@ export class ExecutionPlan {
     private readonly stagingOffsets: number[],
     private readonly media: Map<number, MediaBinding>,
     private readonly owned: GPUBuffer[],
+    private readonly onDestroy: ((released: Promise<void>) => void) | undefined,
   ) {
     this.externalSteps = steps.filter((step) => step.external.length > 0);
     for (const { name, buffer } of plan.outputs) {
@@ -82,12 +84,17 @@ export class ExecutionPlan {
     Object.freeze(this.gpuOutputs);
   }
 
-  /** Creates every GPU resource of `plan`. `parameters` are shared, keyed by tensor name. */
+  /**
+   * Creates every GPU resource of `plan`. `parameters` are shared, keyed by
+   * tensor name. `onDestroy` is told when the plan is destroyed, with a promise
+   * settling once it no longer uses them.
+   */
   static async create(
     device: GPUDevice,
     graph: Graph,
     plan: Plan,
     parameters: Map<string, GPUBuffer>,
+    onDestroy?: (released: Promise<void>) => void,
   ): Promise<ExecutionPlan> {
     const media = new Map<number, MediaBinding>();
     const owned: GPUBuffer[] = [];
@@ -188,6 +195,8 @@ export class ExecutionPlan {
         return { buffer, dimensions: inputBindings.readbackDimensions(), idle: Promise.resolve() };
       });
 
+      // Creation succeeds on a lost device, with unusable resources.
+      assertDevice(device);
       return new ExecutionPlan(
         device,
         plan,
@@ -199,11 +208,12 @@ export class ExecutionPlan {
         stagingOffsets,
         media,
         owned,
+        onDestroy,
       );
     } catch (error) {
       for (const buffer of owned) buffer.destroy();
       for (const binding of media.values()) binding.destroy();
-      throw error;
+      throw deviceLoss(device) ?? error;
     }
   }
 
@@ -211,20 +221,21 @@ export class ExecutionPlan {
   destroy(): Promise<void> {
     if (this.destruction) return this.destruction;
     this.disposed = true;
-    return (this.destruction = Promise.all([
-      this.submitted,
-      ...this.ring.map((slot) => slot.idle),
-    ]).then(() => {
-      for (const buffer of this.owned) buffer.destroy();
-      for (const binding of this.media.values()) binding.destroy();
-      this.inputBindings.clear();
-      this.owned.length = 0;
-      this.buffers.length = 0;
-      this.steps.length = 0;
-      this.externalSteps.length = 0;
-      this.ring.length = 0;
-      this.media.clear();
-    }));
+    this.destruction = Promise.all([this.submitted, ...this.ring.map((slot) => slot.idle)]).then(
+      () => {
+        for (const buffer of this.owned) buffer.destroy();
+        for (const binding of this.media.values()) binding.destroy();
+        this.inputBindings.clear();
+        this.owned.length = 0;
+        this.buffers.length = 0;
+        this.steps.length = 0;
+        this.externalSteps.length = 0;
+        this.ring.length = 0;
+        this.media.clear();
+      },
+    );
+    this.onDestroy?.(this.destruction);
+    return this.destruction;
   }
 
   private assertActive(): void {
@@ -328,6 +339,7 @@ export class ExecutionPlan {
 
   private async measure(inputs: Record<string, RunInput>): Promise<Profile> {
     const { device, steps } = this;
+    assertDevice(device);
     if (!steps.length) {
       this.submit(inputs);
       return new Profile([], new BigInt64Array(0));
@@ -367,7 +379,7 @@ export class ExecutionPlan {
       encoder.copyBufferToBuffer(resolved, 0, readback, 0, count * 8);
       device.queue.submit([encoder.finish()]);
 
-      await readback.mapAsync(GPUMapMode.READ);
+      await mapRead(device, readback);
       const timestamps = new BigInt64Array(readback.getMappedRange().slice(0));
       return new Profile(this.plan.dispatches, timestamps);
     } finally {
@@ -381,6 +393,7 @@ export class ExecutionPlan {
   /** Encodes one run and its optional output consumer or readback copy. */
   private submit(inputs: Record<string, RunInput>, slot?: Slot, consume?: GpuConsumer): void {
     const { device, plan, buffers, steps, stagingOffsets } = this;
+    assertDevice(device);
     const encoder = device.createCommandEncoder();
     this.inputBindings.write(encoder, inputs, slot?.dimensions);
     this.bindExternal();
@@ -404,27 +417,17 @@ export class ExecutionPlan {
 
   private async read({ buffer: staging, dimensions }: Slot): Promise<Record<string, RunOutput>> {
     const { plan, stagingOffsets } = this;
-    await staging.mapAsync(GPUMapMode.READ);
+    await mapRead(this.device, staging);
     try {
       const mapped = staging.getMappedRange();
       const symbols = this.inputBindings.outputSymbols(dimensions);
       const outputs: Record<string, RunOutput> = Object.create(null);
       for (let i = 0; i < plan.outputs.length; i++) {
-        const { name, buffer } = plan.outputs[i]!;
-        const start = stagingOffsets[i]!;
+        const { name, buffer, dtype, shape } = plan.outputs[i]!;
         const size = plan.buffers[buffer]!.size;
-        const planShape = plan.outputs[i]!.shape;
-        const wanted = symbols && requestedOutputShape(this.graph, i, planShape, symbols);
-        const dtype = plan.outputs[i]!.dtype;
-        const array =
-          dtype === "i32" || dtype === "i64"
-            ? Int32Array
-            : dtype === "bool"
-              ? Uint32Array
-              : Float32Array;
-        const source = new array(mapped, start, size / 4);
-        const values = wanted ? trim(source, planShape, wanted) : source.slice();
-        outputs[name] = dtype === "i64" ? BigInt64Array.from(values as Int32Array, BigInt) : values;
+        const source = new (storageArray(dtype))(mapped, stagingOffsets[i]!, size / 4);
+        const wanted = symbols && requestedOutputShape(this.graph, i, shape, symbols);
+        outputs[name] = copyOutput(source, dtype, shape, wanted);
       }
       return outputs;
     } finally {

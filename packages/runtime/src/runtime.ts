@@ -1,6 +1,7 @@
 import type { Features, Graph, Limits, GpuClass } from "../wasm/avel_wasm.js";
 import { fetchGraph, loadCompiler, loadGraph, type WasmSource } from "./compiler.js";
 import type { CpuRuntime } from "./cpu.js";
+import { assertDevice, deviceLoss, watchDevice } from "./device.js";
 import { AvelError } from "./errors.js";
 import { Model } from "./model.js";
 import { loadParameters } from "./safetensors.js";
@@ -93,7 +94,15 @@ export class WebGpuRuntime {
   /** Register a pure custom op before compiling models that use it. */
   registerOp(name: string, op: CustomOp): this {
     validateRegistration(name, op);
-    this.registry.set(name, Object.freeze({ ...op, inputs: Object.freeze([...op.inputs]) }));
+    // Bound explicitly: a spread would drop the methods of a class instance.
+    this.registry.set(
+      name,
+      Object.freeze({
+        inputs: Object.freeze([...op.inputs]),
+        shape: op.shape.bind(op),
+        kernel: op.kernel.bind(op),
+      }),
+    );
     this.revision++;
     return this;
   }
@@ -113,9 +122,12 @@ export class WebGpuRuntime {
     readonly gpuClass: GpuClass,
     readonly autotune: boolean,
     readonly tuningCache: TuningCache,
-  ) {}
+  ) {
+    watchDevice(device);
+  }
 
   private buildModel(graph: Graph, weights: ReadonlyMap<string, Float32Array>): Model {
+    assertDevice(this.device);
     const loaded = loadGraph(graph);
     const parameters = new Map<string, GPUBuffer>();
     try {
@@ -134,12 +146,13 @@ export class WebGpuRuntime {
     } catch (error) {
       loaded.free();
       for (const buffer of parameters.values()) buffer.destroy();
-      throw error;
+      throw deviceLoss(this.device) ?? error;
     }
   }
 
   /** Loads a model directory containing `model.graph.json` and `model.safetensors`. */
   async load(url: string): Promise<Model> {
+    assertDevice(this.device);
     const base = url.endsWith("/") ? url : `${url}/`;
     const graph = await fetchGraph(base);
     // Validated before any weight is downloaded.
@@ -147,11 +160,12 @@ export class WebGpuRuntime {
     let parameters: Map<string, GPUBuffer> | undefined;
     try {
       parameters = await loadParameters(this.device, `${base}model.safetensors`, graph.parameters);
+      assertDevice(this.device);
       return new Model(this, graph, loaded, parameters);
     } catch (error) {
       for (const buffer of parameters?.values() ?? []) buffer.destroy();
       loaded.free();
-      throw error;
+      throw deviceLoss(this.device) ?? error;
     }
   }
 }

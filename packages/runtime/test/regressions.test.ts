@@ -1,5 +1,6 @@
 import { expect, mock, test } from "bun:test";
 import type { Parameter } from "../wasm/avel_wasm.js";
+import { DeviceLostError } from "../src/index.js";
 import { loadParameters } from "../src/safetensors.js";
 import { trim } from "../src/shapes.js";
 import {
@@ -7,6 +8,7 @@ import {
   IDENTITY,
   MLP,
   MLP_TENSORS,
+  compileMlp,
   fakeDevice,
   loadIdentity,
   loadModel,
@@ -225,6 +227,29 @@ test("destroy waits for pending readbacks and destroys plans and shared weights"
   await expect(plan.run({ input: mlpInput() })).rejects.toThrow("destroyed");
   expect(() => plan.runGpu({ input: mlpInput() })).toThrow("destroyed");
   await plan.destroy();
+});
+
+test("a repeated destroy keeps shared weights alive until pending runs settle", async () => {
+  const { model, plan, buffers, calls } = await compileMlp();
+  const weights = buffers.filter(({ label }) => label in MLP_TENSORS);
+  const gate = Promise.withResolvers<void>();
+  for (const buffer of buffers.filter(({ label }) => label.startsWith("staging")))
+    buffer.mapAsync = () => gate.promise;
+  // The staging ring has three slots, so the fourth run cannot submit yet.
+  const runs = Promise.all(Array.from({ length: 4 }, () => plan.run({ input: mlpInput() })));
+  const first = model.destroy();
+  await Bun.sleep(0);
+  const second = model.destroy();
+  try {
+    await Bun.sleep(0);
+    expect(calls.filter((call) => call === "submit")).toHaveLength(3);
+    expect(weights.map(({ destroyed }) => destroyed)).toEqual([false, false, false, false]);
+  } finally {
+    gate.resolve();
+    await Promise.all([runs, first, second]);
+  }
+  expect(calls.filter((call) => call === "submit")).toHaveLength(4);
+  expect(buffers.every(({ destroyed }) => destroyed)).toBe(true);
 });
 
 test("recompiles a destroyed cached plan", async () => {
@@ -538,4 +563,69 @@ test("profiling allocation failures release the query set and earlier buffers", 
   expect(fake.buffers.at(-1)!.destroyed).toBe(true);
   expect(() => plan.runGpu({ input: mlpInput() })).not.toThrow();
   await plan.destroy();
+});
+
+test("a lost device rejects every use of its models instead of doing nothing", async () => {
+  const fake = fakeDevice(["timestamp-query"]);
+  const { model, plan } = await compileMlp(fake);
+  await fake.lose();
+  const inputs = { input: mlpInput() };
+  const submits = fake.calls.filter((call) => call === "submit").length;
+  expect(() => plan.runGpu(inputs)).toThrow(DeviceLostError);
+  for (const use of [
+    plan.run(inputs),
+    plan.run(inputs, { keepOnGpu: true }),
+    plan.profile(inputs),
+    model.compile({ input: [3, 4] }),
+    model.compile({ input: [5, 4] }),
+  ])
+    await expect(use).rejects.toThrow("WebGPU device lost (unknown): GPU reset");
+  expect(() => model.resetState()).toThrow(DeviceLostError);
+  expect(fake.calls.filter((call) => call === "submit")).toHaveLength(submits);
+  await model.destroy();
+  expect(fake.buffers.every(({ destroyed }) => destroyed)).toBe(true);
+});
+
+test("losing the device rejects pending readbacks and compilations with its reason", async () => {
+  const fake = fakeDevice();
+  const { model, plan } = await compileMlp(fake);
+  const gate = Promise.withResolvers<void>();
+  for (const buffer of fake.buffers) buffer.mapAsync = () => gate.promise;
+  const run = plan.run({ input: mlpInput() });
+  const createPipeline = fake.device.createComputePipelineAsync;
+  const pipelines = Promise.withResolvers<void>();
+  fake.device.createComputePipelineAsync = async (descriptor) => {
+    // Pipelines of a lost device resolve, although they are unusable.
+    await pipelines.promise;
+    return createPipeline(descriptor);
+  };
+  const compilation = model.compile({ input: [5, 4] });
+  await Bun.sleep(0);
+  // As in Chrome, the map rejects before `device.lost` resolves.
+  gate.reject(new DOMException("mapAsync aborted", "AbortError"));
+  await Bun.sleep(0);
+  const lost = fake.lose();
+  await expect(run).rejects.toThrow(DeviceLostError);
+  await lost;
+  pipelines.resolve();
+  await expect(compilation).rejects.toThrow(DeviceLostError);
+});
+
+test("a destroyed plan leaves the model, which still waits for its pending runs", async () => {
+  const { model, plan, buffers } = await compileMlp();
+  const plans = (model as unknown as { plans: Map<string, unknown> }).plans;
+  const weights = buffers.filter(({ label }) => label in MLP_TENSORS);
+  const gate = Promise.withResolvers<void>();
+  for (const buffer of buffers.filter(({ label }) => label.startsWith("staging")))
+    buffer.mapAsync = () => gate.promise;
+  // The staging ring has three slots, so the fourth run cannot submit yet.
+  const runs = Promise.all(Array.from({ length: 4 }, () => plan.run({ input: mlpInput() })));
+  const released = plan.destroy();
+  expect(plans.size).toBe(0);
+  const destroyed = model.destroy();
+  await Bun.sleep(0);
+  expect(weights.some(({ destroyed }) => destroyed)).toBe(false);
+  gate.resolve();
+  await Promise.all([runs, released, destroyed]);
+  expect(buffers.every(({ destroyed }) => destroyed)).toBe(true);
 });

@@ -14,7 +14,7 @@ export type {
   Plan,
   TensorDesc,
 } from "../wasm/avel_wasm.js";
-export { AvelError } from "./errors.js";
+export { AvelError, DeviceLostError } from "./errors.js";
 export { type CompileSettings, Model } from "./model.js";
 export {
   ExecutionPlan,

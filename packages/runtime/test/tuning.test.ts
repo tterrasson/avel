@@ -61,3 +61,18 @@ test("autotuning replaces stale tiles, releases trial buffers and reuses the mea
   expect(fake.calls).not.toContain("timed pass");
   expect(cached.plan.shaders).toEqual(tuned.plan.shaders);
 });
+
+test("a tuning cache that throws synchronously does not prevent tuning", async () => {
+  const fake = fakeDevice(["timestamp-query"]);
+  const unavailable = () => {
+    throw new Error("storage is disabled");
+  };
+  serveMlp();
+  const rt = await runtime(fake.device, {
+    autotune: true,
+    tuningCache: { get: unavailable, set: unavailable },
+  });
+  const model = await loadModel(rt, "/mlp");
+  await model.compile({ input: [3, 4] });
+  expect(fake.calls).toContain("timed pass");
+});

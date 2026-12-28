@@ -6,7 +6,9 @@ import type {
   Plan,
   TileConfig,
 } from "../wasm/avel_wasm.js";
+import { DeviceLostError } from "./errors.js";
 import { ExecutionPlan, type RunInput } from "./plan.js";
+import { product, storageArray } from "./shapes.js";
 
 export interface TuningCache {
   get(key: string): Promise<Record<string, TileConfig> | undefined>;
@@ -113,24 +115,15 @@ export async function tune(
   ]);
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
   const key = Array.from(new Uint8Array(digest), (n) => n.toString(16).padStart(2, "0")).join("");
-  const cached = await cache.get(key).catch(() => undefined);
-  if (cached) {
-    try {
-      return loaded.compile({ ...options, tiles: cached });
-    } catch {
-      /* stale or damaged cache */
-    }
+  try {
+    const cached = await cache.get(key);
+    if (cached) return loaded.compile({ ...options, tiles: cached });
+  } catch {
+    /* unavailable, stale or damaged cache */
   }
   const inputs: Record<string, RunInput> = Object.create(null);
-  for (const input of baseline.inputs) {
-    const length = input.shape.reduce((a, b) => a * b, 1);
-    inputs[input.name] =
-      input.dtype === "i32" || input.dtype === "i64"
-        ? new Int32Array(length)
-        : input.dtype === "bool"
-          ? new Uint32Array(length)
-          : new Float32Array(length);
-  }
+  for (const { name, dtype, shape } of baseline.inputs)
+    inputs[name] = new (storageArray(dtype))(product(shape));
   const best = new Map<string, number>();
   const selected: Record<string, TileConfig> = Object.create(null);
   // A small bounded sweep, including the default and scalar matmul fallback.
@@ -186,7 +179,7 @@ export async function tune(
         }
       }
     } catch (error) {
-      if (!candidate) throw error;
+      if (!candidate || error instanceof DeviceLostError) throw error;
     } finally {
       try {
         if (execution || states.length) await device.queue.onSubmittedWorkDone();
@@ -199,6 +192,10 @@ export async function tune(
       }
     }
   }
-  await cache.set(key, selected).catch(() => {});
+  try {
+    await cache.set(key, selected);
+  } catch {
+    /* optional persistence */
+  }
   return loaded.compile({ ...options, tiles: selected });
 }

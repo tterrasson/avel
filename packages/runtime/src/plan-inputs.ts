@@ -2,7 +2,7 @@ import type { Graph, Plan } from "../wasm/avel_wasm.js";
 import { BucketInputs } from "./buckets.js";
 import { AvelError } from "./errors.js";
 import type { MediaBinding, MediaInputSource } from "./media.js";
-import { pad, product } from "./shapes.js";
+import { pad, product, storageArray } from "./shapes.js";
 
 type CpuInput = Float32Array | Int32Array | Uint32Array;
 /**
@@ -23,7 +23,7 @@ interface Padding {
 
 interface InputBinding {
   name: string;
-  array: typeof Float32Array | typeof Int32Array | typeof Uint32Array;
+  array: ReturnType<typeof storageArray>;
   media: MediaBinding | undefined;
   buffer: GPUBuffer | undefined;
   bytes: number;
@@ -49,12 +49,7 @@ export class PlanInputs {
       ? new BucketInputs(graph, plan.inputs, (index) => media.has(plan.inputs[index]!.buffer))
       : undefined;
     this.bindings = plan.inputs.map(({ name, shape, dtype, buffer }, index) => {
-      const array =
-        dtype === "f32"
-          ? Float32Array
-          : dtype === "i32" || dtype === "i64"
-            ? Int32Array
-            : Uint32Array;
+      const array = storageArray(dtype);
       const image = media.get(buffer);
       const layout = this.bucket?.padding(index);
       const padding = layout && { ...layout, scratch: new array(product(shape)) };

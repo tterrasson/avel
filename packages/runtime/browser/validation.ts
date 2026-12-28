@@ -7,7 +7,13 @@ import { assertClose } from "./numeric.js";
  * loaded, compiled, run, and compared against the exporter's test vectors,
  * with a tolerance per dtype.
  */
-import { ExecutionPlan, Model, Runtime, type WebGpuRuntime } from "../src/index.js";
+import {
+  DeviceLostError,
+  ExecutionPlan,
+  Model,
+  Runtime,
+  type WebGpuRuntime,
+} from "../src/index.js";
 
 import { registerValidationOp, validateExtensions } from "./extension-validation.js";
 
@@ -377,6 +383,36 @@ async function main(): Promise<void> {
     const actual = outputs.x;
     assert(actual instanceof Float32Array, "identity output was not read back");
     compare(actual, input, "f32", "identity output x");
+  });
+
+  await test("reports a lost device", async () => {
+    const lost = await Runtime.create({
+      backend: "webgpu",
+      wasm: new URL(WASM_URL, window.location.href),
+    });
+    const model = await lost.load("/tests/fixtures/identity/");
+    const plan = await model.compile({ x: [2, 4] });
+    const inputs = { x: new Float32Array(8) };
+    const rejects = async (use: () => unknown, what: string) => {
+      let error: unknown;
+      try {
+        await use();
+      } catch (caught) {
+        error = caught;
+      }
+      assert(error instanceof DeviceLostError, `${what}: expected a DeviceLostError, got ${error}`);
+    };
+    await plan.run(inputs);
+    const pending = plan.run(inputs);
+    await plan.run(inputs, { keepOnGpu: true });
+    lost.device.destroy();
+    // The readback may have completed before the loss.
+    await pending.catch((error) => rejects(() => Promise.reject(error), "pending run"));
+    await lost.device.lost;
+    await rejects(() => plan.run(inputs), "run");
+    await rejects(() => plan.runGpu(inputs), "runGpu");
+    await rejects(() => model.compile({ x: [3, 4] }), "compile");
+    await model.destroy();
   });
 
   const skipExternalVideo = new URLSearchParams(location.search).get("skipExternalVideo") === "1";

@@ -70,7 +70,9 @@ export class FakeBuffer {
 export function fakeDevice(features: string[] = [], durationNs = (_wgsl: string) => 10) {
   const calls: string[] = [];
   const buffers: FakeBuffer[] = [];
+  const lost = Promise.withResolvers<GPUDeviceLostInfo>();
   const device = {
+    lost: lost.promise,
     features: new Set<string>(features),
     pushErrorScope() {},
     async popErrorScope() {
@@ -151,7 +153,16 @@ export function fakeDevice(features: string[] = [], durationNs = (_wgsl: string)
       },
     },
   };
-  return { device: device as unknown as GPUDevice, calls, buffers };
+  /** Loses the device, as a driver reset does: pending and later maps reject. */
+  const lose = async (message = "GPU reset") => {
+    for (const buffer of buffers)
+      buffer.mapAsync = async () => {
+        throw new DOMException("mapAsync aborted", "AbortError");
+      };
+    lost.resolve({ reason: "unknown", message } as GPUDeviceLostInfo);
+    await Bun.sleep(0);
+  };
+  return { device: device as unknown as GPUDevice, calls, buffers, lose };
 }
 
 export function safetensors(

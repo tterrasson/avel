@@ -1,5 +1,6 @@
-import type { Graph } from "../wasm/avel_wasm.js";
+import type { Dtype, Graph } from "../wasm/avel_wasm.js";
 import { AvelError } from "./errors.js";
+import type { TensorOutput } from "./plan.js";
 
 /** Validate before cache lookup or rounding, so a cache hit cannot hide invalid inputs. */
 export function validateShapes(
@@ -47,6 +48,23 @@ export function validateShapes(
 
 export function product(shape: number[]): number {
   return shape.reduce((a, b) => a * b, 1);
+}
+
+/** The typed array over a tensor's 32-bit storage, where i64 is narrowed to i32. */
+export function storageArray(dtype: Dtype) {
+  return dtype === "f32" ? Float32Array : dtype === "bool" ? Uint32Array : Int32Array;
+}
+
+/** Copies an output from its reused storage, trimmed to `wanted` if given and widened for i64. */
+export function copyOutput(
+  source: Float32Array | Int32Array | Uint32Array,
+  dtype: Dtype,
+  shape: number[],
+  wanted: number[] | undefined,
+): TensorOutput {
+  const values = wanted ? trim(source, shape, wanted) : source;
+  if (dtype === "i64") return BigInt64Array.from(values, BigInt);
+  return wanted ? values : values.slice();
 }
 
 /** Pad each contiguous block along the one variable axis of an input. */

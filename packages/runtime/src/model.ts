@@ -4,6 +4,7 @@ import type { WebGpuRuntime } from "./runtime.js";
 import { customKernels } from "./custom.js";
 import { tune } from "./tuning.js";
 import { snapShapes, validateShapes } from "./shapes.js";
+import { assertDevice } from "./device.js";
 import { AvelError } from "./errors.js";
 
 export interface CompileSettings {
@@ -30,7 +31,10 @@ export interface CompileSettings {
 export class Model {
   readonly backend = "webgpu" as const;
   private readonly plans = new Map<string, Promise<ExecutionPlan>>();
+  /** Settles once each destroyed plan stops using the parameters. */
+  private readonly releasing = new Set<Promise<void>>();
   private destroyed = false;
+  private destruction?: Promise<void>;
   /** The compiler's copy of the graph, freed by `destroy`. */
   private loaded: LoadedGraph | undefined;
   /** Frozen: the compiler keeps its own copy, which later edits would not reach. */
@@ -79,8 +83,9 @@ export class Model {
    */
   resetState(): void {
     if (this.destroyed) throw new AvelError("model is destroyed");
-    if (!this.initialState.size) return;
     const { device } = this.runtime;
+    assertDevice(device);
+    if (!this.initialState.size) return;
     const encoder = device.createCommandEncoder();
     for (const [tensor, initial] of this.initialState)
       encoder.copyBufferToBuffer(initial, 0, this.parameters.get(tensor)!, 0, initial.size);
@@ -92,8 +97,9 @@ export class Model {
     inputShapes: Record<string, number[]>,
     settings: CompileSettings = {},
   ): Promise<ExecutionPlan> {
-    const { features } = this.runtime;
+    const { device, features } = this.runtime;
     if (this.destroyed) throw new AvelError("model is destroyed");
+    assertDevice(device);
     const f16 =
       settings.f16 ?? (this.runtime.preferF16 && features.shaderF16 && (this.graph.f16 ?? false));
     const bucket = settings.bucket ?? 0;
@@ -114,29 +120,33 @@ export class Model {
     ]);
     let plan = this.plans.get(key);
     if (!plan) {
-      plan = this.create(inputShapes, settings, f16, bucket);
-      this.plans.set(key, plan);
-      void plan.catch(() => {
+      const forget = () => {
         if (this.plans.get(key) === plan) this.plans.delete(key);
+      };
+      plan = this.create(inputShapes, settings, f16, bucket, (released) => {
+        forget();
+        this.releasing.add(released);
+        void released.then(() => this.releasing.delete(released));
       });
+      this.plans.set(key, plan);
+      void plan.catch(forget);
     }
     const execution = await plan;
     if (this.destroyed) throw new AvelError("model is destroyed");
-    if (execution.destroyed) {
-      if (this.plans.get(key) === plan) this.plans.delete(key);
-      return this.compile(inputShapes, settings);
-    }
-    return execution;
+    return execution.destroyed ? this.compile(inputShapes, settings) : execution;
   }
 
   /** Release cached plans and shared parameter buffers. */
-  async destroy(): Promise<void> {
+  destroy(): Promise<void> {
     this.destroyed = true;
-    const plans = await Promise.allSettled(this.plans.values());
-    this.plans.clear();
-    await Promise.all(
-      plans.map((result) => (result.status === "fulfilled" ? result.value.destroy() : undefined)),
-    );
+    // Later calls wait for the first: a run still queued needs the parameters.
+    return (this.destruction ??= this.release());
+  }
+
+  private async release(): Promise<void> {
+    for (const result of await Promise.allSettled(this.plans.values()))
+      if (result.status === "fulfilled") void result.value.destroy();
+    await Promise.all(this.releasing);
     for (const buffer of this.parameters.values()) buffer.destroy();
     this.parameters.clear();
     for (const buffer of this.initialState.values()) buffer.destroy();
@@ -151,6 +161,7 @@ export class Model {
     settings: CompileSettings,
     f16: boolean,
     bucket: number,
+    onDestroy: (released: Promise<void>) => void,
   ): Promise<ExecutionPlan> {
     const { device, limits, features } = this.runtime;
     // Plans are registered before `destroy` can run, and it waits for them.
@@ -185,7 +196,7 @@ export class Model {
         plan,
         this.runtime.tuningCache,
       );
-    return ExecutionPlan.create(device, this.graph, plan, this.parameters);
+    return ExecutionPlan.create(device, this.graph, plan, this.parameters, onDestroy);
   }
 }
 

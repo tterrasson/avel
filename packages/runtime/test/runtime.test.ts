@@ -475,6 +475,28 @@ test("custom registration stays outside the hot path and invalidates compiled pl
   expect(kernels).toBe(2);
 });
 
+test("custom ops can be class instances", async () => {
+  class Scale {
+    readonly inputs = ["x"];
+    constructor(private readonly factor: number) {}
+    shape(inputs: readonly { shape: number[] }[]) {
+      return [...inputs[0]!.shape];
+    }
+    kernel() {
+      return {
+        wgsl: `@compute @workgroup_size(1) fn main() { output[0] = x[0] * ${this.factor}.0; }`,
+        workgroups: [1, 1, 1] as [number, number, number],
+      };
+    }
+  }
+  const rt = await runtime(fakeDevice().device);
+  rt.registerOp("test.scale.default", new Scale(3));
+  const g = rt.graph();
+  const model = ownModel(g.build([g.op("test.scale.default", [g.input("x", [1])])]));
+  const plan = await model.compile({ x: [1] });
+  expect(plan.plan.shaders.some(({ wgsl }) => wgsl.includes("x[0] * 3.0"))).toBe(true);
+});
+
 test("rejects malformed custom op registrations", async () => {
   const rt = await runtime(fakeDevice().device);
   const definition = {
