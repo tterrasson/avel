@@ -572,14 +572,15 @@ test("a lost device rejects every use of its models instead of doing nothing", a
   const inputs = { input: mlpInput() };
   const submits = fake.calls.filter((call) => call === "submit").length;
   expect(() => plan.runGpu(inputs)).toThrow(DeviceLostError);
+  // Started one at a time: a rejection left waiting for its turn counts as unhandled.
   for (const use of [
-    plan.run(inputs),
-    plan.run(inputs, { keepOnGpu: true }),
-    plan.profile(inputs),
-    model.compile({ input: [3, 4] }),
-    model.compile({ input: [5, 4] }),
+    () => plan.run(inputs),
+    () => plan.run(inputs, { keepOnGpu: true }),
+    () => plan.profile(inputs),
+    () => model.compile({ input: [3, 4] }),
+    () => model.compile({ input: [5, 4] }),
   ])
-    await expect(use).rejects.toThrow("WebGPU device lost (unknown): GPU reset");
+    await expect(use()).rejects.toThrow("WebGPU device lost (unknown): GPU reset");
   expect(() => model.resetState()).toThrow(DeviceLostError);
   expect(fake.calls.filter((call) => call === "submit")).toHaveLength(submits);
   await model.destroy();
