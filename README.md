@@ -21,13 +21,13 @@ compiles it to fused WGSL and runs it on WebGPU, with a Wasm CPU fallback.
 | `crates/avel-compiler` | `avel-compiler` | Compiles a graph into an execution plan |
 | `crates/avel-wasm` | | Wasm bindings for the compiler and CPU executor, source of the TypeScript types |
 | `crates/avel-cli` | `avel-cli` | Compiles plans ahead of time |
-| `packages/runtime` | `avel-runtime` | Runs plans with the native WebGPU API or on the CPU |
-| `packages/tokenizer` | `avel-tokenizer` | Optional BPE and WordPiece text encoding |
+| `packages/runtime` | `@tterrasson/avel-runtime` | Runs plans with the native WebGPU API or on the CPU |
+| `packages/tokenizer` | `@tterrasson/avel-tokenizer` | Optional BPE and WordPiece text encoding |
 
 ## Quick start
 
 ```ts
-import { Runtime } from "avel-runtime";
+import { Runtime } from "@tterrasson/avel-runtime";
 
 const rt = await Runtime.create({ preferF16: true });
 console.log(rt.backend); // "webgpu" or "cpu"
@@ -252,13 +252,13 @@ readback:
 
 ```ts
 // inference-worker.ts (bundle as a module worker)
-import { hostWorker } from "avel-runtime";
+import { hostWorker } from "@tterrasson/avel-runtime";
 hostWorker(self); // An optional second argument encodes a GPU consumer.
 ```
 
 ```ts
 // Main thread
-import { WorkerSession } from "avel-runtime";
+import { WorkerSession } from "@tterrasson/avel-runtime";
 
 const session = await WorkerSession.create(
   new Worker(new URL("./inference-worker.js", import.meta.url), { type: "module" }),

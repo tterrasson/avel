@@ -1,11 +1,11 @@
-# avel-tokenizer
+# @tterrasson/avel-tokenizer
 
 Optional browser and Node.js text encoding for avel models. Use the
 `tokenizer.json` exported with the original Hugging Face model. Pass its
 `tokenizer_config.json` when the model uses extra tokenizer metadata.
 
 ```ts
-import { TextTokenizer } from "avel-tokenizer";
+import { TextTokenizer } from "@tterrasson/avel-tokenizer";
 
 const json = await fetch("/model/tokenizer.json").then((response) => response.json());
 const tokenizer = new TextTokenizer(json);

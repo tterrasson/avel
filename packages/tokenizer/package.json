@@ -1,5 +1,5 @@
 {
-  "name": "avel-tokenizer",
+  "name": "@tterrasson/avel-tokenizer",
   "version": "0.1.0",
   "description": "Optional text input for avel models using tokenizer.json",
   "license": "MIT",
