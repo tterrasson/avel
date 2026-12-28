@@ -6,7 +6,7 @@
       "name": "avel-workspace",
     },
     "packages/runtime": {
-      "name": "@avel/runtime",
+      "name": "avel-runtime",
       "version": "0.1.0",
       "devDependencies": {
         "@types/bun": "^1.5.0",
@@ -16,7 +16,7 @@
       },
     },
     "packages/tokenizer": {
-      "name": "@avel/tokenizer",
+      "name": "avel-tokenizer",
       "version": "0.1.0",
       "dependencies": {
         "@huggingface/tokenizers": "0.2.0",
@@ -28,9 +28,9 @@
     },
   },
   "packages": {
-    "@avel/runtime": ["@avel/runtime@workspace:packages/runtime"],
+    "avel-runtime": ["avel-runtime@workspace:packages/runtime"],
 
-    "@avel/tokenizer": ["@avel/tokenizer@workspace:packages/tokenizer"],
+    "avel-tokenizer": ["avel-tokenizer@workspace:packages/tokenizer"],
 
     "@huggingface/tokenizers": ["@huggingface/tokenizers@0.2.0", "", {}, "sha512-LidMHe1FpcSYH4vcSjXooda34pC0M8m1gmDOv7SQi6Iv+ib1zX7J3sHBCC9/3FPCkn2k1b55FneVqMRxrr99pg=="],
 

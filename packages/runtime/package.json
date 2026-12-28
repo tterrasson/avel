@@ -1,5 +1,5 @@
 {
-  "name": "@avel/runtime",
+  "name": "avel-runtime",
   "version": "0.1.0",
   "description": "WebGPU inference runtime for small PyTorch networks",
   "license": "MIT",

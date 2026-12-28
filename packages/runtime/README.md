@@ -1,11 +1,11 @@
-# @avel/runtime
+# avel-runtime
 
 Runs small PyTorch networks in a browser with WebGPU or a CPU fallback. Export the model with
 [`avel-export`](https://github.com/tterrasson/avel/tree/main/python/avel-export)
 and serve its files from the same origin as the application.
 
 ```ts
-import { Runtime } from "@avel/runtime";
+import { Runtime } from "avel-runtime";
 
 const runtime = await Runtime.create();
 console.log(runtime.backend); // "webgpu" or "cpu"
